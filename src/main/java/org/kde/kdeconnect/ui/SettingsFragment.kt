@@ -29,6 +29,7 @@ import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
+import androidx.preference.PreferenceManager
 import androidx.preference.SwitchPreference
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
@@ -63,6 +64,8 @@ class SettingsFragment : PreferenceFragmentCompat() {
             deviceNamePref(context),
             themePref(context),
             persistentNotificationPref(context),
+            idleStopPref(context),
+            idleStopMinutesPref(context),
             trustedNetworkPref(context),
             devicesByIpPref(context),
             bluetoothSupportPref(context),
@@ -165,6 +168,30 @@ class SettingsFragment : PreferenceFragmentCompat() {
                 true
             }
         }
+
+    private fun idleStopPref(context: Context) = SwitchPreference(context).apply {
+        key = KEY_IDLE_STOP_ENABLED
+        setDefaultValue(IDLE_STOP_DEFAULT_ENABLED)
+        setTitle(R.string.setting_idle_stop)
+        setSummary(R.string.setting_idle_stop_description)
+        onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _: Preference?, new: Any ->
+            // The time is only used while the switch is on
+            findPreference<Preference>(KEY_IDLE_STOP_MINUTES)?.isEnabled = new as Boolean
+            true
+        }
+    }
+
+    private fun idleStopMinutesPref(context: Context) = ListPreference(context).apply {
+        key = KEY_IDLE_STOP_MINUTES
+        setTitle(R.string.setting_idle_stop_after)
+        setDialogTitle(R.string.setting_idle_stop_after)
+        setEntries(R.array.idle_stop_minutes_entries)
+        setEntryValues(R.array.idle_stop_minutes_values)
+        setDefaultValue(IDLE_STOP_DEFAULT_MINUTES.toString())
+        summaryProvider = ListPreference.SimpleSummaryProvider.getInstance()
+        isEnabled = PreferenceManager.getDefaultSharedPreferences(context)
+            .getBoolean(KEY_IDLE_STOP_ENABLED, IDLE_STOP_DEFAULT_ENABLED)
+    }
 
     val activityLauncherWithDevicesByIpRefresh = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         updateDevicesByIpSummary()
@@ -278,5 +305,11 @@ class SettingsFragment : PreferenceFragmentCompat() {
     companion object {
         const val KEY_BLUETOOTH_ENABLED: String = "bluetooth_enabled"
         const val KEY_APP_THEME: String = "theme_pref"
+
+        /** Stop the background service when the app is closed and no device is connected for a while */
+        const val KEY_IDLE_STOP_ENABLED: String = "idle_stop_enabled"
+        const val KEY_IDLE_STOP_MINUTES: String = "idle_stop_minutes"
+        const val IDLE_STOP_DEFAULT_ENABLED: Boolean = true
+        const val IDLE_STOP_DEFAULT_MINUTES: Int = 10
     }
 }

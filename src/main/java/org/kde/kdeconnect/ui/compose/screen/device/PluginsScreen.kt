@@ -21,8 +21,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
@@ -153,18 +155,28 @@ private fun PluginButton(
 ) {
     Card(
         shape = MaterialTheme.shapes.medium,
-        modifier = modifier.semantics { role = Role.Button },
+        modifier = modifier.semantics { role = if (button.checked != null) Role.Switch else Role.Button },
         onClick = onClick
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
-            Icon(
-                painter = painterResource(id = button.iconRes),
-                modifier = Modifier.padding(top = 12.dp),
-                contentDescription = null
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Icon(
+                    painter = painterResource(id = button.iconRes),
+                    modifier = Modifier.padding(top = 12.dp),
+                    contentDescription = null
+                )
+                // The whole card is the click target, the switch only shows the state
+                button.checked?.let { checked ->
+                    Switch(checked = checked, onCheckedChange = null)
+                }
+            }
             Text(
                 text = button.name,
                 maxLines = 2,

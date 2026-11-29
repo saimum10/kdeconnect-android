@@ -457,6 +457,28 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
 
     <string name="pref_plugin_systemvolume">System volume</string>
     <string name="pref_plugin_systemvolume_desc">Control the system volume of the remote device</string>
+    <string name="pref_plugin_audiostream">Audio stream</string>
+    <string name="pref_plugin_audiostream_desc">Play audio from the computer on the speaker of this device</string>
+    <string name="pref_plugin_micstream">Phone microphone</string>
+    <string name="pref_plugin_micstream_desc">Use this device as a microphone for the computer</string>
+    <string name="audiostream_button">Play PC audio here</string>
+    <string name="micstream_button">Use as PC microphone</string>
+    <string name="micstream_permission_explanation">Microphone access is needed to send audio to the computer</string>
+    <string name="micstream_notification_title">Microphone is being shared</string>
+    <string name="micstream_notification_text">Sending audio to %1$s</string>
+    <string name="micstream_notification_stop">Stop</string>
+    <string name="micstream_request_title">Microphone requested</string>
+    <string name="micstream_request_text">%1$s asks to use the microphone of this device. Tap to allow.</string>
+    <string name="audiostream_codec_title">Speaker codec</string>
+    <string name="micstream_codec_title">Microphone codec</string>
+    <string-array name="stream_codec_entries">
+        <item>PCM (uncompressed, more data)</item>
+        <item>Opus (compressed, less data)</item>
+    </string-array>
+    <string-array name="stream_codec_values" translatable="false">
+        <item>pcm</item>
+        <item>opus</item>
+    </string-array>
     <string name="mute">Mute</string>
     <string name="all">All</string>
 
@@ -472,6 +494,21 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
     <string name="setting_persistent_notification">Show persistent notification</string>
     <string name="setting_persistent_notification_oreo">Persistent notification</string>
     <string name="setting_persistent_notification_description">Tap to enable/disable in Notification settings</string>
+    <string name="setting_idle_stop">Stop app when no device is connected</string>
+    <string name="setting_idle_stop_description">Stops the background service, and its notification, when the app is closed (not open and not in recent apps) and no device has been connected for the chosen time. Open the app to start it again.</string>
+    <string name="setting_idle_stop_after">Stop after</string>
+    <string-array name="idle_stop_minutes_entries">
+        <item>5 minutes</item>
+        <item>10 minutes</item>
+        <item>20 minutes</item>
+        <item>30 minutes</item>
+    </string-array>
+    <string-array name="idle_stop_minutes_values" translatable="false">
+        <item>5</item>
+        <item>10</item>
+        <item>20</item>
+        <item>30</item>
+    </string-array>
 
     <string name="extra_options">Extra options</string>
     <string name="privacy_options">Privacy options</string>

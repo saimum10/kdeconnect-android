@@ -5,6 +5,7 @@
  */
 package org.kde.kdeconnect
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -12,6 +13,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.ConnectivityManager.NetworkCallback
@@ -19,7 +21,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import androidx.annotation.MainThread
 import androidx.core.app.NotificationCompat
@@ -27,6 +31,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
+import androidx.preference.PreferenceManager
 import org.kde.kdeconnect.backends.BaseLinkProvider
 import org.kde.kdeconnect.backends.BaseLinkProvider.ConnectionReceiver
 import org.kde.kdeconnect.backends.bluetooth.BluetoothLinkProvider
@@ -38,6 +43,7 @@ import org.kde.kdeconnect.plugins.runcommand.RunCommandActivity
 import org.kde.kdeconnect.plugins.runcommand.RunCommandPlugin
 import org.kde.kdeconnect.plugins.share.SendFileActivity
 import org.kde.kdeconnect.ui.MainActivity
+import org.kde.kdeconnect.ui.SettingsFragment
 import org.kde.kdeconnect_tp.R
 
 /**
@@ -45,6 +51,8 @@ import org.kde.kdeconnect_tp.R
  * - Keeps the app running by creating a foreground notification.
  * - Holds references to the active LinkProviders, but doesn't handle the DeviceLink those create (the KdeConnect class does that).
  * - Listens for network connectivity changes and tells the LinkProviders to re-check for devices.
+ * It stops itself when the app was closed and no device has been connected for a while (a
+ * setting, see [updateIdleTimer]).
  * It can be started by the KdeConnectBroadcastReceiver on some events or when the MainActivity is launched.
  */
 class BackgroundService : Service() {
@@ -58,6 +66,83 @@ class BackgroundService : Service() {
     /** Indicates whether device is connected over wifi / usb / bluetooth / (anything other than cellular) */
     val isConnectedToNonCellularNetwork: LiveData<Boolean>
         field = MutableLiveData<Boolean>()
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** True while [idleStop] is waiting to be run */
+    private var idleStopScheduled = false
+
+    private val idleStop = Runnable {
+        idleStopScheduled = false
+        if (shouldStopWhenIdle()) {
+            Log.i(TAG, "The app is closed and no device was connected for a while, stopping")
+            stopForeground(true) // Pass STOP_FOREGROUND_REMOVE instead of true when we only support API 24+
+            stopSelf()
+        }
+    }
+
+    // Held here because SharedPreferences only keeps its listeners weakly
+    private val idleStopPreferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == SettingsFragment.KEY_IDLE_STOP_ENABLED || key == SettingsFragment.KEY_IDLE_STOP_MINUTES) {
+            mainHandler.post { updateIdleTimer(restart = true) }
+        }
+    }
+
+    private fun isIdleStopEnabled(): Boolean =
+        PreferenceManager.getDefaultSharedPreferences(this)
+            .getBoolean(SettingsFragment.KEY_IDLE_STOP_ENABLED, SettingsFragment.IDLE_STOP_DEFAULT_ENABLED)
+
+    private fun idleStopDelayMs(): Long {
+        val minutes = PreferenceManager.getDefaultSharedPreferences(this)
+            .getString(SettingsFragment.KEY_IDLE_STOP_MINUTES, null)?.toIntOrNull()
+            ?: SettingsFragment.IDLE_STOP_DEFAULT_MINUTES
+        return minutes * 60_000L
+    }
+
+    private fun hasConnectedDevice(): Boolean =
+        applicationInstance.devices.values.any { it.isReachable && it.isPaired }
+
+    /**
+     * Whether the app has a task, which is the case while it is open and also while it is in the
+     * list of recent apps. It is gone when the app is closed and removed from that list (or was
+     * never opened, eg. after the phone booted).
+     */
+    private fun hasAppTask(): Boolean =
+        runCatching { getSystemService<ActivityManager>()?.appTasks?.isNotEmpty() == true }.getOrDefault(false)
+
+    /** Whether the service should be running no longer: the app is closed and no device is connected. */
+    private fun shouldStopWhenIdle(): Boolean =
+        isIdleStopEnabled() && !hasConnectedDevice() && !hasAppTask()
+
+    /**
+     * Starts the countdown to stopping the service while [shouldStopWhenIdle] is true, and
+     * cancels it otherwise. A countdown that is running goes on, unless [restart] is set (the
+     * setting was switched).
+     */
+    @MainThread
+    private fun updateIdleTimer(restart: Boolean = false) {
+        if (!shouldStopWhenIdle()) {
+            mainHandler.removeCallbacks(idleStop)
+            idleStopScheduled = false
+            return
+        }
+        if (idleStopScheduled && !restart) return
+        mainHandler.removeCallbacks(idleStop)
+        mainHandler.postDelayed(idleStop, idleStopDelayMs())
+        idleStopScheduled = true
+    }
+
+    // The user removed the app from the list of recent apps: the countdown can start now
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // The system updates its task list around this call, so look at it a moment later
+        mainHandler.postDelayed({ updateIdleTimer() }, TASK_LIST_SETTLE_MS)
+    }
+
+    private fun onDeviceListChanged() {
+        updateForegroundNotification()
+        // Called from other threads
+        mainHandler.post { updateIdleTimer() }
+    }
 
     fun updateForegroundNotification() {
         if (NotificationHelper.isPersistentNotificationEnabled(this)) {
@@ -104,7 +189,7 @@ class BackgroundService : Service() {
         this.applicationInstance = KdeConnect.getInstance()
         instance = this
 
-        KdeConnect.getInstance().addDeviceListChangedCallback("BackgroundService", this::updateForegroundNotification)
+        KdeConnect.getInstance().addDeviceListChangedCallback("BackgroundService", this::onDeviceListChanged)
 
         // Register screen on listener
         val filter = IntentFilter(Intent.ACTION_SCREEN_ON)
@@ -152,6 +237,10 @@ class BackgroundService : Service() {
             linkProvider.onStart()
         }
         initialized = true
+
+        PreferenceManager.getDefaultSharedPreferences(this)
+            .registerOnSharedPreferenceChangeListener(idleStopPreferenceListener)
+        updateIdleTimer()
     }
 
     fun changePersistentNotificationVisibility(visible: Boolean) {
@@ -251,6 +340,10 @@ class BackgroundService : Service() {
             linkProvider.onStop()
         }
         KdeConnect.getInstance().removeDeviceListChangedCallback("BackgroundService")
+        PreferenceManager.getDefaultSharedPreferences(this)
+            .unregisterOnSharedPreferenceChangeListener(idleStopPreferenceListener)
+        mainHandler.removeCallbacks(idleStop)
+        idleStopScheduled = false
         screenOnReceiver?.let { unregisterReceiver(it) }
         screenOnReceiver = null
         networkCallback?.let { getSystemService<ConnectivityManager>()?.unregisterNetworkCallback(it) }
@@ -276,6 +369,8 @@ class BackgroundService : Service() {
                 startForeground(FOREGROUND_NOTIFICATION_ID, createForegroundNotification())
             }
         }
+        // Eg. the app was opened, which cancels the countdown to stopping
+        mainHandler.post { updateIdleTimer() }
         if (intent != null && intent.getBooleanExtra("refresh", false)) {
             onNetworkChange(null)
         }
@@ -287,6 +382,7 @@ class BackgroundService : Service() {
 
         private const val UPDATE_IMMUTABLE_FLAGS = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         private const val FOREGROUND_NOTIFICATION_ID = 1
+        private const val TASK_LIST_SETTLE_MS = 1000L
 
         var instance: BackgroundService? = null
             private set
