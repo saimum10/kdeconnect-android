@@ -306,7 +306,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
         const val KEY_BLUETOOTH_ENABLED: String = "bluetooth_enabled"
         const val KEY_APP_THEME: String = "theme_pref"
 
-        /** Stop the background service when the app is closed and no device is connected for a while */
+        /** Stop the background service when no device is connected for a while */
         const val KEY_IDLE_STOP_ENABLED: String = "idle_stop_enabled"
         const val KEY_IDLE_STOP_MINUTES: String = "idle_stop_minutes"
         const val IDLE_STOP_DEFAULT_ENABLED: Boolean = true

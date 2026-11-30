@@ -5,7 +5,6 @@
  */
 package org.kde.kdeconnect
 
-import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -51,8 +50,8 @@ import org.kde.kdeconnect_tp.R
  * - Keeps the app running by creating a foreground notification.
  * - Holds references to the active LinkProviders, but doesn't handle the DeviceLink those create (the KdeConnect class does that).
  * - Listens for network connectivity changes and tells the LinkProviders to re-check for devices.
- * It stops itself when the app was closed and no device has been connected for a while (a
- * setting, see [updateIdleTimer]).
+ * It stops itself when no device has been connected for a while (a setting, see
+ * [updateIdleTimer]).
  * It can be started by the KdeConnectBroadcastReceiver on some events or when the MainActivity is launched.
  */
 class BackgroundService : Service() {
@@ -75,7 +74,7 @@ class BackgroundService : Service() {
     private val idleStop = Runnable {
         idleStopScheduled = false
         if (shouldStopWhenIdle()) {
-            Log.i(TAG, "The app is closed and no device was connected for a while, stopping")
+            Log.i(TAG, "No device was connected for a while, stopping")
             stopForeground(true) // Pass STOP_FOREGROUND_REMOVE instead of true when we only support API 24+
             stopSelf()
         }
@@ -102,17 +101,9 @@ class BackgroundService : Service() {
     private fun hasConnectedDevice(): Boolean =
         applicationInstance.devices.values.any { it.isReachable && it.isPaired }
 
-    /**
-     * Whether the app has a task, which is the case while it is open and also while it is in the
-     * list of recent apps. It is gone when the app is closed and removed from that list (or was
-     * never opened, eg. after the phone booted).
-     */
-    private fun hasAppTask(): Boolean =
-        runCatching { getSystemService<ActivityManager>()?.appTasks?.isNotEmpty() == true }.getOrDefault(false)
-
-    /** Whether the service should be running no longer: the app is closed and no device is connected. */
+    /** Whether the service should be running no longer: no device is connected. */
     private fun shouldStopWhenIdle(): Boolean =
-        isIdleStopEnabled() && !hasConnectedDevice() && !hasAppTask()
+        isIdleStopEnabled() && !hasConnectedDevice()
 
     /**
      * Starts the countdown to stopping the service while [shouldStopWhenIdle] is true, and
@@ -130,12 +121,6 @@ class BackgroundService : Service() {
         mainHandler.removeCallbacks(idleStop)
         mainHandler.postDelayed(idleStop, idleStopDelayMs())
         idleStopScheduled = true
-    }
-
-    // The user removed the app from the list of recent apps: the countdown can start now
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        // The system updates its task list around this call, so look at it a moment later
-        mainHandler.postDelayed({ updateIdleTimer() }, TASK_LIST_SETTLE_MS)
     }
 
     private fun onDeviceListChanged() {
@@ -369,7 +354,7 @@ class BackgroundService : Service() {
                 startForeground(FOREGROUND_NOTIFICATION_ID, createForegroundNotification())
             }
         }
-        // Eg. the app was opened, which cancels the countdown to stopping
+        // Make sure the countdown to stopping is running (or cancelled) after a (re)start
         mainHandler.post { updateIdleTimer() }
         if (intent != null && intent.getBooleanExtra("refresh", false)) {
             onNetworkChange(null)
@@ -382,7 +367,6 @@ class BackgroundService : Service() {
 
         private const val UPDATE_IMMUTABLE_FLAGS = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         private const val FOREGROUND_NOTIFICATION_ID = 1
-        private const val TASK_LIST_SETTLE_MS = 1000L
 
         var instance: BackgroundService? = null
             private set
