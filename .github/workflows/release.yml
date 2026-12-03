@@ -1,0 +1,69 @@
+# Manual release: Actions -> Release -> Run workflow -> enter a tag (e.g. v1.37.3-audio1).
+#
+# Builds the APK(s) via build-apk.yml, then creates the tag on the built commit and
+# publishes a GitHub Release with the APK(s) attached:
+#   - no signing secrets : debug APK only
+#   - signing secrets    : debug APK + signed release APK
+#
+# No need to create or push the tag yourself. Run it from the branch you want to release.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'New release tag (e.g. v1.37.3-audio1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate tag
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Invalid tag '$TAG' (use only letters, digits, '.', '_' and '-')"
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::Tag '$TAG' already exists. Pick a new tag."
+            exit 1
+          fi
+
+  build:
+    needs: check
+    uses: ./.github/workflows/build-apk.yml
+    secrets: inherit
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: kdeconnect-audiostream-apk
+
+      - name: Create tag and publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          # Debug APK always exists; the release APK only when signing secrets are set.
+          files: '*.apk'
+          fail_on_unmatched_files: true
+          generate_release_notes: true

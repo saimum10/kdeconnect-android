@@ -182,6 +182,8 @@ class LanLink(
             server.setSoTimeout(10 * 1000)
 
             payloadSocket = server.accept()
+            // No Nagle delay: streamed audio is written in small chunks
+            runCatching { payloadSocket.tcpNoDelay = true }
             LanLinkProvider.enableKeepAlive(payloadSocket)
 
             // Convert to SSL if needed
@@ -237,6 +239,8 @@ class LanLink(
                 val tcpPort = np.payloadTransferInfo.getValue("port").jsonPrimitive.int
                 val deviceAddress = socket.getRemoteSocketAddress() as InetSocketAddress
                 payloadSocket.connect(InetSocketAddress(deviceAddress.address, tcpPort))
+                // No Nagle delay: streamed audio is written in small chunks
+                runCatching { payloadSocket.tcpNoDelay = true }
                 LanLinkProvider.enableKeepAlive(payloadSocket)
                 payloadSocket = convertToSslSocket(context, payloadSocket, deviceId,
                     isDeviceTrusted = true,

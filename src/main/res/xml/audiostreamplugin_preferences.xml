@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<!--
+SPDX-FileCopyrightText: 2026 Saimum
+
+SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+-->
+
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    tools:keep="@xml/audiostreamplugin_preferences">
+
+    <ListPreference
+        android:defaultValue="pcm"
+        android:entries="@array/stream_codec_entries"
+        android:entryValues="@array/stream_codec_values"
+        android:key="codec"
+        android:summary="%s"
+        android:title="@string/audiostream_codec_title" />
+</PreferenceScreen>

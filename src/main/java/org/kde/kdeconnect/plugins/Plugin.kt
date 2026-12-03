@@ -51,7 +51,16 @@ abstract class Plugin {
         }
     }
 
-    data class PluginUiButton(val name: String, @get:DrawableRes val iconRes: Int, val onClick: (parentActivity: Activity) -> Unit)
+    /**
+     * @param checked null for a normal button. Otherwise the button is shown with an on/off switch
+     * that displays this state.
+     */
+    data class PluginUiButton(
+        val name: String,
+        @get:DrawableRes val iconRes: Int,
+        val checked: Boolean? = null,
+        val onClick: (parentActivity: Activity) -> Unit,
+    )
     data class PluginUiMenuEntry(val name: String, val onClick: (parentActivity: Activity) -> Unit)
 
     /**
