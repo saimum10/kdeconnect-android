@@ -179,7 +179,7 @@ class LanLink(
                 ?: throw IOException("Payload for packet ${np.type} has no InputStream")
 
             // Wait a maximum of 10 seconds for the other end to establish a connection with our socket, close it afterwards
-            server.setSoTimeout(10 * 1000)
+            server.soTimeout = 10 * 1000
 
             payloadSocket = server.accept()
             // No Nagle delay: streamed audio is written in small chunks
@@ -237,7 +237,7 @@ class LanLink(
             var payloadSocket = Socket()
             try {
                 val tcpPort = np.payloadTransferInfo.getValue("port").jsonPrimitive.int
-                val deviceAddress = socket.getRemoteSocketAddress() as InetSocketAddress
+                val deviceAddress = socket.remoteSocketAddress as InetSocketAddress
                 payloadSocket.connect(InetSocketAddress(deviceAddress.address, tcpPort))
                 // No Nagle delay: streamed audio is written in small chunks
                 runCatching { payloadSocket.tcpNoDelay = true }

@@ -6,7 +6,6 @@
 package org.kde.kdeconnect.plugins.micstream
 
 import android.Manifest
-import android.app.Activity
 import android.app.NotificationManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -16,8 +15,8 @@ import org.kde.kdeconnect.helpers.LifecycleHelper
 import org.kde.kdeconnect.helpers.NotificationHelper
 import org.kde.kdeconnect.plugins.Plugin
 import org.kde.kdeconnect.plugins.PluginFactory.LoadablePlugin
+import org.kde.kdeconnect.plugins.audiostream.AudioSettings
 import org.kde.kdeconnect.plugins.audiostream.CodecSync
-import org.kde.kdeconnect.ui.PluginSettingsFragment
 import org.kde.kdeconnect_tp.R
 
 /**
@@ -25,8 +24,8 @@ import org.kde.kdeconnect_tp.R
  *
  * Sends a `kdeconnect.micstream` packet whose payload is an endless stream, either raw PCM
  * (signed 16 bit little endian) or Opus (Android 10+). Fields in the body: `sampleRate`,
- * `channels`, `encoding` ("pcm_s16le" or "opus"). Which one is sent is the codec setting of this
- * plugin, which [CodecSync] keeps equal to the computer's codec setting
+ * `channels`, `encoding` ("pcm_s16le" or "opus"). Which one is sent is the microphone codec
+ * setting (advanced audio settings), which [CodecSync] keeps equal to the computer's codec setting
  * (`kdeconnect.micstream.codec`). Opus is always 48000 Hz and sent as length prefixed RTP packets.
  *
  * The computer can ask for it with `kdeconnect.micstream.request`: `start = true` (optional
@@ -46,7 +45,7 @@ class MicStreamPlugin : Plugin() {
     private val lock = Any()
     private var input: MicInputStream? = null
 
-    private val codecSync = CodecSync(this, PACKET_TYPE_MICSTREAM_CODEC)
+    private val codecSync = CodecSync(this, PACKET_TYPE_MICSTREAM_CODEC, AudioSettings.KEY_MIC_CODEC)
 
     val isStreaming: Boolean
         get() = synchronized(lock) { input != null }
@@ -62,14 +61,8 @@ class MicStreamPlugin : Plugin() {
     override val outgoingPacketTypes: Array<String> =
         arrayOf(PACKET_TYPE_MICSTREAM, PACKET_TYPE_MICSTREAM_CODEC)
 
-    override val hasSettings: Boolean = true
-
-    override fun getSettingsFragment(activity: Activity): PluginSettingsFragment {
-        return PluginSettingsFragment.newInstance(pluginKey, device.deviceId, R.xml.micstreamplugin_preferences)
-    }
-
     override fun onCreate() {
-        codecSync.start()
+        codecSync.start(context)
     }
 
     override val requiredPermissions: Array<String> = arrayOf(Manifest.permission.RECORD_AUDIO)

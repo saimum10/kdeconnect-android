@@ -5,13 +5,13 @@
  */
 package org.kde.kdeconnect.plugins.audiostream
 
-import android.app.Activity
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.PlaybackParams
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -20,6 +20,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.getSystemService
+import androidx.preference.PreferenceManager
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
@@ -28,7 +29,6 @@ import java.util.concurrent.TimeUnit
 import org.kde.kdeconnect.NetworkPacket
 import org.kde.kdeconnect.plugins.Plugin
 import org.kde.kdeconnect.plugins.PluginFactory.LoadablePlugin
-import org.kde.kdeconnect.ui.PluginSettingsFragment
 import org.kde.kdeconnect_tp.R
 
 /**
@@ -42,7 +42,8 @@ import org.kde.kdeconnect_tp.R
  *
  * Opus is sent as RTP packets with a 16 bit length in front of each (RFC 4571), see [Opus]. It
  * is decoded with the platform's MediaCodec. Which one the computer sends is its codec setting,
- * which is kept equal to this device's codec setting by [CodecSync] (`kdeconnect.audiostream.codec`).
+ * which is kept equal to this device's speaker codec setting (advanced audio settings) by [CodecSync]
+ * (`kdeconnect.audiostream.codec`).
  *
  * A packet with `stop = true` and no payload stops playback. If the device needs to stop
  * the stream (e.g. audio focus was taken by a phone call) it sends
@@ -54,8 +55,9 @@ import org.kde.kdeconnect_tp.R
  * state, so it also turns on when the computer starts a stream by itself. It is off again whenever
  * the stream ends or the device disconnects.
  *
- * To keep the delay low the payload socket is read on its own thread. If more than
- * [MAX_BACKLOG_MS] of audio is waiting to be played, the oldest audio is dropped.
+ * To keep the delay low the payload socket is read on its own thread. The audio waiting to be
+ * played is the buffer, whose size, adaptive growth and catch-up speed come from the advanced audio
+ * settings, see [AudioSettings].
  */
 @LoadablePlugin
 class AudioStreamPlugin : Plugin() {
@@ -63,7 +65,7 @@ class AudioStreamPlugin : Plugin() {
     private val sessionLock = Any()
     private var session: PlaybackSession? = null
 
-    private val codecSync = CodecSync(this, PACKET_TYPE_AUDIOSTREAM_CODEC)
+    private val codecSync = CodecSync(this, PACKET_TYPE_AUDIOSTREAM_CODEC, AudioSettings.KEY_SPEAKER_CODEC)
 
     // Between turning the switch on and the computer's stream arriving
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -92,14 +94,8 @@ class AudioStreamPlugin : Plugin() {
     override val outgoingPacketTypes: Array<String> =
         arrayOf(PACKET_TYPE_AUDIOSTREAM_REQUEST, PACKET_TYPE_AUDIOSTREAM_CODEC)
 
-    override val hasSettings: Boolean = true
-
-    override fun getSettingsFragment(activity: Activity): PluginSettingsFragment {
-        return PluginSettingsFragment.newInstance(pluginKey, device.deviceId, R.xml.audiostreamplugin_preferences)
-    }
-
     override fun onCreate() {
-        codecSync.start()
+        codecSync.start(context)
     }
 
     override fun getUiButtons(): List<PluginUiButton> = listOf(
@@ -283,6 +279,34 @@ class AudioStreamPlugin : Plugin() {
         private var droppedChunks = 0
         private var lastDropLog = 0L
 
+        // The advanced audio settings, read again every SETTINGS_REFRESH_MS on the player thread
+        private val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        private var settingsLoaded = false
+        private var lastSettingsRead = 0L
+        private var adaptive = false
+        private var maxBufferMs = AudioSettings.DEFAULT_BUFFER_MS
+
+        // The buffer: how much audio is kept queued. The adaptive buffer changes it. The reader
+        // thread looks at these three as well
+        @Volatile
+        private var targetMs = AudioSettings.DEFAULT_BUFFER_MS
+
+        @Volatile
+        private var delayReduce = AudioSettings.DEFAULT_DELAY_REDUCE
+
+        @Volatile
+        private var speedSupported = true
+
+        // Player thread only
+        private var buffering = true // waiting for the queue to fill up
+        private var bufferingSince = 0L
+        private var trackStarted = false
+        private var catchingUp = false
+        private var trackMs = 0 // length of the AudioTrack's own buffer
+        private var lastUnderruns = 0
+        private var underrunGraceUntil = 0L
+        private var lastBump = 0L
+
         @Volatile
         private var track: AudioTrack? = null
 
@@ -355,10 +379,14 @@ class AudioStreamPlugin : Plugin() {
             }
             val bytesPerFrame = channels * BYTES_PER_SAMPLE
 
-            // ~100 ms of audio, or the platform minimum if that is larger
+            loadSettings(SystemClock.elapsedRealtime())
+
+            // The cushion against a jittery network is the queue, so the track itself only gets a
+            // small buffer: TRACK_BUFFER_MS, or the platform minimum if that is larger
             val minBuffer = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-            val wanted = bytesPerFrame * (sampleRate / 10)
+            val wanted = bytesPerFrame * (sampleRate * TRACK_BUFFER_MS / 1000)
             val bufferSize = if (minBuffer > 0) maxOf(minBuffer, wanted) else wanted
+            trackMs = bufferSize / bytesPerFrame * 1000 / sampleRate
 
             val trackBuilder = AudioTrack.Builder()
                 .setAudioAttributes(
@@ -376,7 +404,8 @@ class AudioStreamPlugin : Plugin() {
                 )
                 .setBufferSizeInBytes(bufferSize)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // A track that has to play faster (reduce delay) can't use the low latency path
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !delayReduce) {
                 trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             }
             val audioTrack = trackBuilder.build()
@@ -387,32 +416,72 @@ class AudioStreamPlugin : Plugin() {
 
             // 20 ms chunks, always whole frames
             val chunkSize = bytesPerFrame * (sampleRate / 50)
-            val maxChunks = MAX_BACKLOG_MS / CHUNK_MS
-            val targetChunks = BACKLOG_TARGET_MS / CHUNK_MS
 
             // The socket is read on its own thread so it is always drained, even while the
-            // AudioTrack write below blocks. All waiting audio is then in `queue`, where the
-            // oldest chunks can be dropped when too much piles up (a stalled network that
-            // catches up in a burst, or a sender clock that runs a little fast).
-            val reader = Thread({ readLoop(chunkSize, maxChunks, targetChunks) }, "AudioStreamRead")
+            // AudioTrack write below blocks. All waiting audio is then in `queue`, which is the
+            // buffer: the player starts when it holds `targetMs`, plays it down at the speed the
+            // sender fills it, speeds up if too much piles up and waits for it to fill again
+            // when it ran empty.
+            val reader = Thread({ readLoop(chunkSize) }, "AudioStreamRead")
             reader.isDaemon = true
 
             val opusDecoder = if (opus) OpusDecoder(channels) else null
             decoder = opusDecoder
 
-            audioTrack.play()
             Log.i(
                 TAG,
                 "Playing ${if (opus) "Opus" else "PCM"} stream: $sampleRate Hz, $channels ch, " +
-                    "buffer $bufferSize bytes, max backlog $MAX_BACKLOG_MS ms"
+                    "buffer $targetMs ms (adaptive $adaptive, up to $maxBufferMs ms), " +
+                    "reduce delay $delayReduce, track buffer $bufferSize bytes"
             )
             reader.start()
 
             while (!stopped) {
-                val chunk = queue.poll(PLAYER_POLL_MS, TimeUnit.MILLISECONDS)
+                val now = SystemClock.elapsedRealtime()
+                loadSettings(now)
                 if (focusLost) checkPermanentFocusLoss()
+                if (readerDone && queue.isEmpty()) break
+
+                if (focusPaused) {
+                    // The reader drops all audio meanwhile. When playing resumes, fill the queue again
+                    queue.poll(PLAYER_POLL_MS, TimeUnit.MILLISECONDS)
+                    buffering = true
+                    bufferingSince = now
+                    continue
+                }
+
+                if (buffering) {
+                    if (bufferingSince == 0L) bufferingSince = now
+                    val ready = queue.size * CHUNK_MS >= targetMs
+                    if (!ready && !readerDone && now - bufferingSince < PREBUFFER_TIMEOUT_MS) {
+                        SystemClock.sleep(BUFFER_WAIT_MS)
+                        continue
+                    }
+                    buffering = false
+                    bufferingSince = 0L
+                    if (!trackStarted) {
+                        audioTrack.play()
+                        trackStarted = true
+                    }
+                    // The speaker may report a short underrun while it (re)starts, not a real one
+                    lastUnderruns = underrunCount(audioTrack)
+                    underrunGraceUntil = now + UNDERRUN_GRACE_MS
+                }
+
+                // Reduce delay: speed up while too much audio is queued, normal speed again after
+                updateCatchUp(audioTrack, queue.size * CHUNK_MS)
+
+                val underruns = underrunCount(audioTrack)
+                if (now < underrunGraceUntil) {
+                    lastUnderruns = underruns
+                } else if (underruns > lastUnderruns) {
+                    onUnderrun(audioTrack, now, "the speaker ran out of audio")
+                    continue
+                }
+
+                val chunk = queue.poll(PLAYER_POLL_MS, TimeUnit.MILLISECONDS)
                 if (chunk == null) {
-                    if (readerDone && queue.isEmpty()) break
+                    onUnderrun(audioTrack, now, "no audio arrived for $PLAYER_POLL_MS ms")
                     continue
                 }
                 if (focusPaused) continue
@@ -432,6 +501,89 @@ class AudioStreamPlugin : Plugin() {
             }
         }
 
+        /** Reads the advanced audio settings, at most every [SETTINGS_REFRESH_MS]. Player thread. */
+        private fun loadSettings(now: Long) {
+            if (settingsLoaded && now - lastSettingsRead < SETTINGS_REFRESH_MS) return
+            lastSettingsRead = now
+
+            val selected = AudioSettings.bufferMs(prefs)
+            val adaptiveOn = AudioSettings.isAdaptive(prefs)
+            delayReduce = AudioSettings.isDelayReduce(prefs)
+            maxBufferMs = selected
+
+            val previous = targetMs
+            targetMs = when {
+                // Just switched on: start small, the selected size is only the limit
+                adaptiveOn && (!settingsLoaded || !adaptive) -> AudioSettings.adaptiveStartMs(selected)
+                adaptiveOn -> minOf(targetMs, selected)
+                else -> selected
+            }
+            adaptive = adaptiveOn
+
+            // A bigger buffer needs the queue to fill up first
+            if (settingsLoaded && targetMs > previous) {
+                buffering = true
+                bufferingSince = now
+            }
+            settingsLoaded = true
+        }
+
+        private fun underrunCount(audioTrack: AudioTrack): Int =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) audioTrack.underrunCount else 0
+
+        /**
+         * Playback ran out of audio. The adaptive buffer takes one step up (not more often than
+         * every [ADAPT_COOLDOWN_MS] and never above the selected size), then the player waits for
+         * the queue to fill up to the buffer again.
+         */
+        private fun onUnderrun(audioTrack: AudioTrack, now: Long, why: String) {
+            if (catchingUp) setCatchUp(audioTrack, false)
+
+            if (adaptive && now - lastBump >= ADAPT_COOLDOWN_MS) {
+                val next = AudioSettings.nextStepMs(targetMs, maxBufferMs)
+                if (next != targetMs) {
+                    lastBump = now
+                    targetMs = next
+                }
+            }
+            Log.i(TAG, "Audio ran out ($why), buffer is $targetMs ms")
+
+            buffering = true
+            bufferingSince = now
+        }
+
+        /**
+         * Reduce delay: when audio piled up, play it faster instead of dropping it, and go back
+         * to normal speed when only the buffer is left. [depthMs] is the audio waiting in the queue.
+         */
+        private fun updateCatchUp(audioTrack: AudioTrack, depthMs: Int) {
+            if (!delayReduce || !speedSupported) {
+                if (catchingUp) setCatchUp(audioTrack, false)
+                return
+            }
+            // When the buffer is as wanted, the track holds `trackMs` of it and the queue the rest
+            val excess = depthMs - maxOf(targetMs - trackMs, 0)
+            if (!catchingUp && excess >= CATCHUP_START_MS) {
+                setCatchUp(audioTrack, true)
+            } else if (catchingUp && excess <= CATCHUP_STOP_MS) {
+                setCatchUp(audioTrack, false)
+            }
+        }
+
+        private fun setCatchUp(audioTrack: AudioTrack, fast: Boolean) {
+            try {
+                val speed = if (fast) AudioSettings.CATCHUP_SPEED else 1f
+                audioTrack.playbackParams = PlaybackParams().setSpeed(speed).setPitch(1f)
+                catchingUp = fast
+                Log.i(TAG, if (fast) "Audio piled up, playing at ${speed}x" else "Caught up, back to normal speed")
+            } catch (e: Exception) {
+                // Then the oldest audio is dropped when too much piles up, as without reduce delay
+                Log.w(TAG, "Could not change the playback speed", e)
+                speedSupported = false
+                catchingUp = false
+            }
+        }
+
         private fun writePcm(audioTrack: AudioTrack, data: ByteArray, size: Int) {
             var offset = 0
             while (offset < size && !stopped) {
@@ -442,11 +594,12 @@ class AudioStreamPlugin : Plugin() {
         }
 
         /**
-         * Runs on the reader thread: reads whole chunks from the socket into [queue]. When more
-         * than [maxChunks] are waiting, the oldest are dropped down to [targetChunks], so the
-         * delay never grows beyond [MAX_BACKLOG_MS] and playback stays close to live.
+         * Runs on the reader thread: reads whole chunks from the socket into [queue]. If reduce
+         * delay can't deal with it (it is off or the speed can't be changed) and too much audio is
+         * waiting, the oldest is dropped down to the buffer, so the delay stays bounded. With
+         * reduce delay on, that happens only after [EMERGENCY_EXTRA_MS] of extra delay.
          */
-        private fun readLoop(chunkSize: Int, maxChunks: Int, targetChunks: Int) {
+        private fun readLoop(chunkSize: Int) {
             val input = DataInputStream(inputStream)
             try {
                 while (!stopped) {
@@ -461,9 +614,17 @@ class AudioStreamPlugin : Plugin() {
                         continue
                     }
 
-                    if (queue.size > maxChunks) {
+                    val target = targetMs
+                    val limitMs = if (delayReduce && speedSupported) {
+                        target + EMERGENCY_EXTRA_MS
+                    } else {
+                        // Dropping to a lower mark leaves room, so a slow drift does not cause a
+                        // tiny cut every few seconds
+                        target + maxOf(DROP_EXTRA_MS, target)
+                    }
+                    if (queue.size * CHUNK_MS > limitMs) {
                         var dropped = 0
-                        while (queue.size > targetChunks && queue.pollFirst() != null) dropped++
+                        while (queue.size * CHUNK_MS > target && queue.pollFirst() != null) dropped++
                         if (dropped > 0) logDropped(dropped)
                     }
                 }
@@ -613,11 +774,33 @@ class AudioStreamPlugin : Plugin() {
         // Length of one chunk read from the socket (sampleRate / 50 frames)
         private const val CHUNK_MS = 20
 
-        // If more than MAX_BACKLOG_MS of audio is waiting to be played, the oldest is dropped
-        // until BACKLOG_TARGET_MS is left. Dropping to a lower mark leaves room, so a slow
-        // drift does not cause a tiny cut every few seconds
-        private const val MAX_BACKLOG_MS = 200
-        private const val BACKLOG_TARGET_MS = 100
+        // The AudioTrack's own buffer, at least. The rest of the buffer is the queue
+        private const val TRACK_BUFFER_MS = 40
+
+        // While the queue fills up to the buffer: how often to look, and the longest to wait
+        private const val BUFFER_WAIT_MS = 10L
+        private const val PREBUFFER_TIMEOUT_MS = 1500L
+
+        // Underruns reported this long after (re)starting playback are not counted
+        private const val UNDERRUN_GRACE_MS = 300L
+
+        // How often a running stream reads the advanced audio settings again
+        private const val SETTINGS_REFRESH_MS = 500L
+
+        // Reduce delay: speed up when this much more than the buffer is queued, back to normal
+        // speed when only this much more is left
+        private const val CATCHUP_START_MS = 60
+        private const val CATCHUP_STOP_MS = 20
+
+        // Reduce delay on, but the delay grew this far beyond the buffer anyway: drop old audio
+        private const val EMERGENCY_EXTRA_MS = 1000
+
+        // Without reduce delay: old audio is dropped when this much more than the buffer is
+        // queued (or as much as the buffer, if that is more)
+        private const val DROP_EXTRA_MS = 100
+
+        // The adaptive buffer takes at most one step up per this time
+        private const val ADAPT_COOLDOWN_MS = 2000L
 
         // How long the player waits for data before checking for stop, focus loss and so on
         private const val PLAYER_POLL_MS = 100L

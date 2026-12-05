@@ -154,7 +154,7 @@ class MprisNowPlayingFragment : BaseFragment<MprisNowPlayingBinding>(), VolumeKe
                 mprisControlBinding.progressTextview.text = durationToProgress(progress.milliseconds)
                 if (showRemainingTime) {
                     val remaining = ((targetPlayer?.length ?: 0) - progress).coerceAtLeast(0)
-                    mprisControlBinding.timeTextview.text = "-${durationToProgress(remaining.milliseconds)}"
+                    mprisControlBinding.timeTextview.text = remainingToProgress(remaining.milliseconds)
                 }
             }
 
@@ -388,7 +388,7 @@ class MprisNowPlayingFragment : BaseFragment<MprisNowPlayingBinding>(), VolumeKe
         mprisControlBinding.progressTextview.text = durationToProgress(currentPosition.milliseconds)
         if (showRemainingTime) {
             val remaining = (player.length - currentPosition).coerceAtLeast(0)
-            mprisControlBinding.timeTextview.text = "-${durationToProgress(remaining.milliseconds)}"
+            mprisControlBinding.timeTextview.text = remainingToProgress(remaining.milliseconds)
         } else {
             mprisControlBinding.timeTextview.text = durationToProgress(player.length.milliseconds)
         }
@@ -472,10 +472,12 @@ class MprisNowPlayingFragment : BaseFragment<MprisNowPlayingBinding>(), VolumeKe
             }
         }
 
+        private fun remainingToProgress(remaining: Duration): String = "-" + durationToProgress(remaining)
+
         private fun durationToProgress(duration: Duration): String = buildString {
             val length = duration.inWholeSeconds
             var minutes = length / 60
-            if (minutes > 60) {
+            if (minutes >= 60) {
                 val hours = minutes / 60
                 minutes %= 60
                 append(hours)

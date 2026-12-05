@@ -169,7 +169,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
         </activity>
         <activity
             android:name="org.kde.kdeconnect.plugins.share.SendFileActivity"
-            android:label="KDE Connect"
+            android:label="@string/kde_connect"
             android:exported="true"
             android:parentActivityName="org.kde.kdeconnect.ui.MainActivity">
             <meta-data
@@ -430,6 +430,16 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
         <activity
             android:name="org.kde.kdeconnect.ui.TrustedNetworksActivity"
             android:label="@string/trusted_networks"
+            android:parentActivityName="org.kde.kdeconnect.ui.MainActivity">
+            <meta-data
+                android:name="android.support.PARENT_ACTIVITY"
+                android:value="org.kde.kdeconnect.ui.MainActivity" />
+        </activity>
+
+        <activity
+            android:name="org.kde.kdeconnect.ui.AdvancedAudioSettingsActivity"
+            android:label="@string/advanced_audio_settings"
+            android:exported="false"
             android:parentActivityName="org.kde.kdeconnect.ui.MainActivity">
             <meta-data
                 android:name="android.support.PARENT_ACTIVITY"

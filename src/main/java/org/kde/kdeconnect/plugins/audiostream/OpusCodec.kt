@@ -5,12 +5,14 @@
  */
 package org.kde.kdeconnect.plugins.audiostream
 
+import android.content.Context
 import android.content.SharedPreferences
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
+import androidx.preference.PreferenceManager
 import java.io.DataInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -26,8 +28,8 @@ internal object StreamCodec {
     const val PCM = "pcm"
     const val OPUS = "opus"
 
-    /** Key of the setting in the plugin's preferences. */
-    const val PREF_KEY = "codec"
+    /** Key of the setting when it was still a plugin setting of each device (taken over once). */
+    const val LEGACY_PREF_KEY = "codec"
 
     /** Values of the `encoding` field of a stream packet. */
     const val ENCODING_PCM_S16LE = "pcm_s16le"
@@ -276,35 +278,51 @@ internal class OpusEncoder(private val channels: Int, bitrate: Int) {
 }
 
 /**
- * Keeps the codec setting of a plugin equal on this device and on the computer: a change made
- * here is sent over, a change made on the computer is stored here (and shows up in the
- * settings screen). The computer asks for the current value when it connects, so the value on
- * this device wins then.
+ * Keeps a codec setting equal on this device and on the computer: a change made here (in the
+ * advanced audio settings, [prefKey] of the app's default SharedPreferences) is sent over, a
+ * change made on the computer is stored here (and shows up in the settings screen). The computer
+ * asks for the current value when it connects, so the value on this device wins then. The setting
+ * is the same for all devices, so a change also goes to the computers of the other devices.
  *
  * Packet body: `codec` ("pcm" or "opus") sets the value, `request = true` asks for it.
  */
-internal class CodecSync(private val plugin: Plugin, private val packetType: String) {
+internal class CodecSync(
+    private val plugin: Plugin,
+    private val packetType: String,
+    private val prefKey: String,
+) {
 
     /** The value the computer is known to have, so a value that came from it is not sent back. */
     @Volatile
     private var peerCodec: String? = null
 
+    private lateinit var prefs: SharedPreferences
+
     // Held here because SharedPreferences only keeps its listeners weakly
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == StreamCodec.PREF_KEY) onChangedHere()
+        if (key == prefKey) onChangedHere()
     }
 
     /** The codec to use for the stream this device sends or plays. */
     val codec: String
-        get() = StreamCodec.normalize(plugin.preferences.getString(StreamCodec.PREF_KEY, StreamCodec.PCM))
+        get() = StreamCodec.normalize(prefs.getString(prefKey, StreamCodec.PCM))
 
-    fun start() {
+    /** Call from the plugin's onCreate, when its context is set. */
+    fun start(context: Context) {
         peerCodec = null
-        plugin.preferences.registerOnSharedPreferenceChangeListener(listener)
+        prefs = PreferenceManager.getDefaultSharedPreferences(context)
+
+        // The codec used to be a setting of each device's plugin. Take over the old value, once
+        if (!prefs.contains(prefKey)) {
+            plugin.preferences.getString(StreamCodec.LEGACY_PREF_KEY, null)?.let { old ->
+                prefs.edit().putString(prefKey, StreamCodec.normalize(old)).apply()
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
     }
 
     fun stop() {
-        plugin.preferences.unregisterOnSharedPreferenceChangeListener(listener)
+        if (::prefs.isInitialized) prefs.unregisterOnSharedPreferenceChangeListener(listener)
     }
 
     fun onPacket(np: NetworkPacket) {
@@ -316,7 +334,7 @@ internal class CodecSync(private val plugin: Plugin, private val packetType: Str
         if (remote != StreamCodec.PCM && remote != StreamCodec.OPUS) return
         peerCodec = remote
         if (remote != codec) {
-            plugin.preferences.edit().putString(StreamCodec.PREF_KEY, remote).apply()
+            prefs.edit().putString(prefKey, remote).apply()
         }
     }
 

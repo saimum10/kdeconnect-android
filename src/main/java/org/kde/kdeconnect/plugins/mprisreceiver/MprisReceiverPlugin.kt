@@ -76,7 +76,7 @@ class MprisReceiverPlugin : Plugin() {
             ?: return false
 
         val artUrl = np.getString("albumArtUrl", "")
-        if (!artUrl.isEmpty()) {
+        if (artUrl.isNotEmpty()) {
             // run it on a different thread to avoid blocking
             ThreadHelper.runOnNewThread { sendAlbumArt(player, artUrl) }
             return true
@@ -134,9 +134,9 @@ class MprisReceiverPlugin : Plugin() {
 
     private fun createPlayer(controller: MediaController) {
         // Skip the media session we created ourselves as KDE Connect
-        if (controller.getPackageName() == context.packageName) return
+        if (controller.packageName == context.packageName) return
 
-        val playerName = appNameLookup(context, controller.getPackageName())
+        val playerName = appNameLookup(context, controller.packageName)
         val player = MprisReceiverPlayer(controller, playerName, ::sendMetadata)
         // Release the player we replace, if any, so its callback doesn't stay registered
         players.put(player.name, player)?.release()
