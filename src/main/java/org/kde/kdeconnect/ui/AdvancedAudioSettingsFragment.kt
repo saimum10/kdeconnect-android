@@ -5,37 +5,69 @@
  */
 package org.kde.kdeconnect.ui
 
+import android.content.SharedPreferences
 import android.os.Bundle
-import androidx.preference.ListPreference
-import androidx.preference.Preference
-import androidx.preference.PreferenceFragmentCompat
-import androidx.preference.SwitchPreference
+import androidx.fragment.app.Fragment
+import org.kde.kdeconnect.KdeConnect
 import org.kde.kdeconnect.plugins.audiostream.AudioSettings
 import org.kde.kdeconnect_tp.R
 
 /**
- * Buffer size, adaptive buffer and reduce delay of the speaker stream. They are stored in the
- * app's default SharedPreferences and used by [org.kde.kdeconnect.plugins.audiostream.AudioStreamPlugin],
- * also while audio is playing.
+ * The first page of the advanced audio settings: the Audio stream and Phone microphone plugins,
+ * each with a switch (on for all devices at once) and, while it is on, its own page of settings
+ * ([SpeakerAudioSettingsFragment], [MicAudioSettingsFragment]). They are stored in the app's
+ * default SharedPreferences, so they are the same for all devices.
  */
-class AdvancedAudioSettingsFragment : PreferenceFragmentCompat() {
+class AdvancedAudioSettingsFragment : AudioSettingsPageFragment() {
+
+    override val titleRes: Int = R.string.advanced_audio_settings
+
+    // A plugin switch was changed: load or unload the plugin on all devices. Held here because
+    // SharedPreferences only keeps its listeners weakly
+    private val pluginSwitchListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == AudioSettings.KEY_SPEAKER_ENABLED || key == AudioSettings.KEY_MIC_ENABLED) {
+            KdeConnect.getInstance().reloadAllDevicePlugins()
+        }
+    }
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
-        setPreferencesFromResource(R.xml.advanced_audio_preferences, rootKey)
+        val context = preferenceManager.context
+        val screen = preferenceManager.createPreferenceScreen(context)
+        preferenceScreen = screen
 
-        val buffer = findPreference<ListPreference>(AudioSettings.KEY_BUFFER_MS)
-        val adaptive = findPreference<SwitchPreference>(AudioSettings.KEY_ADAPTIVE)
+        screen.addPreference(
+            AudioPluginPreference(
+                context,
+                AudioSettings.KEY_SPEAKER_ENABLED,
+                R.string.pref_plugin_audiostream,
+                R.string.pref_plugin_audiostream_desc,
+            ) { openPage(SpeakerAudioSettingsFragment()) }
+        )
+        screen.addPreference(
+            AudioPluginPreference(
+                context,
+                AudioSettings.KEY_MIC_ENABLED,
+                R.string.pref_plugin_micstream,
+                R.string.pref_plugin_micstream_desc,
+            ) { openPage(MicAudioSettingsFragment()) }
+        )
+    }
 
-        // With the adaptive buffer on, the size is only the limit it can grow to
-        fun showAsLimit(limit: Boolean) {
-            val title = if (limit) R.string.audio_buffer_max_title else R.string.audio_buffer_title
-            buffer?.setTitle(title)
-            buffer?.setDialogTitle(title)
-        }
-        showAsLimit(adaptive?.isChecked == true)
-        adaptive?.onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _, new ->
-            showAsLimit(new as Boolean)
-            true
-        }
+    private fun openPage(page: Fragment) {
+        parentFragmentManager
+            .beginTransaction()
+            .replace(R.id.fragmentPlaceHolder, page)
+            .addToBackStack(null)
+            .commit()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        preferenceManager.sharedPreferences?.registerOnSharedPreferenceChangeListener(pluginSwitchListener)
+    }
+
+    override fun onStop() {
+        preferenceManager.sharedPreferences?.unregisterOnSharedPreferenceChangeListener(pluginSwitchListener)
+        super.onStop()
     }
 }

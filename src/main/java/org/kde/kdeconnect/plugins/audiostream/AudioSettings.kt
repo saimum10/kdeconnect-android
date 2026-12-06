@@ -6,6 +6,8 @@
 package org.kde.kdeconnect.plugins.audiostream
 
 import android.content.SharedPreferences
+import org.kde.kdeconnect.plugins.Plugin
+import org.kde.kdeconnect.plugins.micstream.MicStreamPlugin
 
 /**
  * The "Advanced audio settings". They are app wide (the default SharedPreferences). The buffer
@@ -22,6 +24,10 @@ import android.content.SharedPreferences
  *    back to the buffer, instead of dropping the old audio.
  */
 object AudioSettings {
+    /** On/off of the Audio stream and Phone microphone plugins, the same for all devices. */
+    const val KEY_SPEAKER_ENABLED = "audio_stream_enabled"
+    const val KEY_MIC_ENABLED = "mic_stream_enabled"
+
     const val KEY_BUFFER_MS = "audio_buffer_ms"
     const val KEY_ADAPTIVE = "audio_adaptive_buffer"
     const val KEY_DELAY_REDUCE = "audio_delay_reduce"
@@ -42,6 +48,16 @@ object AudioSettings {
 
     /** Playback speed while catching up with audio that piled up. */
     const val CATCHUP_SPEED = 1.2f
+
+    /**
+     * The key of the on/off switch of these two plugins in the advanced audio settings, null for
+     * every other plugin. Their switch is not in the plugin list of each device.
+     */
+    fun enabledKeyOf(pluginKey: String): String? = when (pluginKey) {
+        Plugin.getPluginKey(AudioStreamPlugin::class.java) -> KEY_SPEAKER_ENABLED
+        Plugin.getPluginKey(MicStreamPlugin::class.java) -> KEY_MIC_ENABLED
+        else -> null
+    }
 
     fun bufferMs(prefs: SharedPreferences): Int {
         val value = prefs.getString(KEY_BUFFER_MS, null)?.toIntOrNull()

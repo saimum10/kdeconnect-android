@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.getSystemService
@@ -307,6 +308,21 @@ class AudioStreamPlugin : Plugin() {
         private var underrunGraceUntil = 0L
         private var lastBump = 0L
 
+        // How much audio the AudioTrack holds that is not played yet: the frames given to it minus
+        // the frames its playback head has passed, counted from the last resync
+        private var frameBytes = 4
+        private var writtenFrames = 0L
+        private var writtenBase = 0L
+        private var headBase = 0L
+
+        // Set (any thread) after the AudioTrack was flushed: it is empty now
+        @Volatile
+        private var resyncRequested = false
+
+        // Reduce delay: the lowest amount of audio that was ready during the current window
+        private var windowStart = 0L
+        private var windowMinMs = Int.MAX_VALUE
+
         @Volatile
         private var track: AudioTrack? = null
 
@@ -334,6 +350,7 @@ class AudioStreamPlugin : Plugin() {
                         track?.pause()
                         track?.flush()
                     }
+                    resyncRequested = true
                 }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                     focusPaused = true
@@ -341,6 +358,7 @@ class AudioStreamPlugin : Plugin() {
                         track?.pause()
                         track?.flush()
                     }
+                    resyncRequested = true
                 }
                 AudioManager.AUDIOFOCUS_GAIN -> {
                     focusLost = false
@@ -359,6 +377,8 @@ class AudioStreamPlugin : Plugin() {
         }
 
         override fun run() {
+            // The sound must not stall because the CPU was busy (or slow, with the screen off)
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             try {
                 playLoop()
             } catch (e: IOException) {
@@ -378,6 +398,7 @@ class AudioStreamPlugin : Plugin() {
                 AudioFormat.CHANNEL_OUT_STEREO
             }
             val bytesPerFrame = channels * BYTES_PER_SAMPLE
+            frameBytes = bytesPerFrame
 
             loadSettings(SystemClock.elapsedRealtime())
 
@@ -422,7 +443,13 @@ class AudioStreamPlugin : Plugin() {
             // buffer: the player starts when it holds `targetMs`, plays it down at the speed the
             // sender fills it, speeds up if too much piles up and waits for it to fill again
             // when it ran empty.
-            val reader = Thread({ readLoop(chunkSize) }, "AudioStreamRead")
+            val reader = Thread(
+                {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                    readLoop(chunkSize)
+                },
+                "AudioStreamRead"
+            )
             reader.isDaemon = true
 
             val opusDecoder = if (opus) OpusDecoder(channels) else null
@@ -441,6 +468,11 @@ class AudioStreamPlugin : Plugin() {
                 loadSettings(now)
                 if (focusLost) checkPermanentFocusLoss()
                 if (readerDone && queue.isEmpty()) break
+
+                if (resyncRequested) {
+                    resyncRequested = false
+                    resyncTrackPosition(audioTrack)
+                }
 
                 if (focusPaused) {
                     // The reader drops all audio meanwhile. When playing resumes, fill the queue again
@@ -466,10 +498,13 @@ class AudioStreamPlugin : Plugin() {
                     // The speaker may report a short underrun while it (re)starts, not a real one
                     lastUnderruns = underrunCount(audioTrack)
                     underrunGraceUntil = now + UNDERRUN_GRACE_MS
+                    resyncTrackPosition(audioTrack)
+                    windowStart = now
+                    windowMinMs = Int.MAX_VALUE
                 }
 
-                // Reduce delay: speed up while too much audio is queued, normal speed again after
-                updateCatchUp(audioTrack, queue.size * CHUNK_MS)
+                // Reduce delay: speed up while too much audio is waiting, normal speed again after
+                controlCatchUp(audioTrack, now)
 
                 val underruns = underrunCount(audioTrack)
                 if (now < underrunGraceUntil) {
@@ -552,21 +587,55 @@ class AudioStreamPlugin : Plugin() {
             bufferingSince = now
         }
 
+        private fun headFrames(audioTrack: AudioTrack): Long =
+            audioTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+
+        /** Treats the AudioTrack as empty from now on (it was flushed, or just started). */
+        private fun resyncTrackPosition(audioTrack: AudioTrack) {
+            writtenBase = writtenFrames
+            headBase = headFrames(audioTrack)
+        }
+
+        /** How much audio is inside the AudioTrack and not played yet. */
+        private fun trackBufferedMs(audioTrack: AudioTrack): Int {
+            val frames = (writtenFrames - writtenBase) - (headFrames(audioTrack) - headBase)
+            return (frames * 1000L / sampleRate).toInt().coerceIn(0, trackMs)
+        }
+
+        /** The audio that is ready to be played: waiting in the queue, and in the AudioTrack. */
+        private fun readyMs(audioTrack: AudioTrack): Int = queue.size * CHUNK_MS + trackBufferedMs(audioTrack)
+
         /**
          * Reduce delay: when audio piled up, play it faster instead of dropping it, and go back
-         * to normal speed when only the buffer is left. [depthMs] is the audio waiting in the queue.
+         * to normal speed when only the buffer is left.
+         *
+         * Playing starts to speed up only if even the lowest amount of audio that was ready
+         * during a whole [CONTROL_WINDOW_MS] was too much, so a short burst from the network does
+         * not count. Going back to normal speed is checked all the time, because at 1.2x the extra
+         * is worked off quickly and must not be played down into the buffer itself.
          */
-        private fun updateCatchUp(audioTrack: AudioTrack, depthMs: Int) {
+        private fun controlCatchUp(audioTrack: AudioTrack, now: Long) {
             if (!delayReduce || !speedSupported) {
                 if (catchingUp) setCatchUp(audioTrack, false)
                 return
             }
-            // When the buffer is as wanted, the track holds `trackMs` of it and the queue the rest
-            val excess = depthMs - maxOf(targetMs - trackMs, 0)
-            if (!catchingUp && excess >= CATCHUP_START_MS) {
-                setCatchUp(audioTrack, true)
-            } else if (catchingUp && excess <= CATCHUP_STOP_MS) {
-                setCatchUp(audioTrack, false)
+            val ready = readyMs(audioTrack)
+
+            if (catchingUp) {
+                if (ready - targetMs <= CATCHUP_STOP_MS) {
+                    setCatchUp(audioTrack, false)
+                    windowStart = now
+                    windowMinMs = Int.MAX_VALUE
+                }
+                return
+            }
+
+            if (ready < windowMinMs) windowMinMs = ready
+            if (now - windowStart >= CONTROL_WINDOW_MS) {
+                val excess = windowMinMs - targetMs
+                windowStart = now
+                windowMinMs = Int.MAX_VALUE
+                if (excess >= CATCHUP_START_MS) setCatchUp(audioTrack, true)
             }
         }
 
@@ -590,6 +659,7 @@ class AudioStreamPlugin : Plugin() {
                 val written = audioTrack.write(data, offset, size - offset, AudioTrack.WRITE_BLOCKING)
                 if (written < 0) throw IOException("AudioTrack write failed: $written")
                 offset += written
+                writtenFrames += written / frameBytes
             }
         }
 
@@ -787,8 +857,9 @@ class AudioStreamPlugin : Plugin() {
         // How often a running stream reads the advanced audio settings again
         private const val SETTINGS_REFRESH_MS = 500L
 
-        // Reduce delay: speed up when this much more than the buffer is queued, back to normal
-        // speed when only this much more is left
+        // Reduce delay: speed up when even the lowest amount of audio ready during one window was
+        // this much more than the buffer, back to normal speed when only this much more is left
+        private const val CONTROL_WINDOW_MS = 1000L
         private const val CATCHUP_START_MS = 60
         private const val CATCHUP_STOP_MS = 20
 

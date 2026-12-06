@@ -14,11 +14,15 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.getSystemService
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
+import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 import org.kde.kdeconnect.plugins.audiostream.Opus
@@ -29,6 +33,12 @@ import org.kde.kdeconnect.plugins.audiostream.StreamCodec
  * An endless [InputStream] of audio recorded from the microphone: raw PCM (signed 16 bit little
  * endian), or Opus when the codec setting says so and the device can encode it (Android 10+).
  * [encoding] tells which one it is. Opus is sent as length prefixed RTP packets, see [Opus].
+ *
+ * The microphone is recorded on a thread of its own and the audio waits in a short queue, so
+ * recording goes on while the network is slow and the link is held up writing to the computer.
+ * The queue holds at most [MAX_BACKLOG_MS]: when the network is slower for longer, the oldest
+ * audio is dropped. The computer cannot catch up on delay, so old audio would only make the
+ * microphone lag from then on.
  *
  * It is used as the payload of a network packet: the link reads from it for as long as the
  * computer keeps the payload connection open. Closing it (which the link does when the connection
@@ -59,83 +69,121 @@ internal class MicInputStream private constructor(
     val encoding: String
         get() = if (encoder != null) StreamCodec.ENCODING_OPUS else StreamCodec.ENCODING_PCM_S16LE
 
-    // Only touched by the thread that reads
-    private var paused = false
-    private var lastCheck = 0L
-
-    // 20 ms of audio. read() never returns more than this so audio reaches the network quickly
-    // instead of waiting for the link's large buffer to fill up.
+    // 20 ms of audio, the unit of everything that is recorded and queued
     private val maxChunk = channels * BYTES_PER_SAMPLE * (sampleRate / 50)
 
     override fun read(): Int = throw IOException("Single byte reads are not supported")
 
-    // Opus only (reading thread): the frame being sent, and encoded packets that are ready
+    // Recorded audio that is waiting to be sent: 20 ms of PCM, or one Opus packet
+    private val queue = LinkedBlockingDeque<ByteArray>()
+
+    @Volatile
+    private var captureFailure: IOException? = null
+
+    private val capture = Thread({ captureLoop() }, "MicCapture")
+
+    // Capture thread only
+    private var paused = false
+    private var lastCheck = 0L
+    private var droppedChunks = 0
+    private var lastDropLog = 0L
+
+    // Reading thread only: the frame being sent, and where the stream is in its numbering
+    private var started = false
     private var frame = ByteArray(0)
     private var framePos = 0
-    private val ready = ArrayDeque<ByteArray>()
-    private val frameSource = ByteArray(maxChunk)
     private var sequence = 0
     private var timestamp = 0
     private val ssrc = Random.nextInt()
 
+    /** Starts recording into the queue. Call once, right after [open]. */
+    private fun start() = capture.start()
+
     override fun read(b: ByteArray, off: Int, len: Int): Int {
-        if (closed.get()) return -1
-        return if (encoder != null) readOpus(encoder, b, off, len) else readPcm(b, off, len)
-    }
-
-    private fun readPcm(b: ByteArray, off: Int, len: Int): Int {
-        val n = record.read(b, off, minOf(len, maxChunk), AudioRecord.READ_BLOCKING)
-        if (n > 0) {
-            updatePaused()
-            if (paused) java.util.Arrays.fill(b, off, off + n, 0.toByte())
+        if (len == 0) return 0
+        if (!started) {
+            // Audio from before the computer connected would only be extra delay
+            started = true
+            while (queue.size > START_KEEP_CHUNKS && queue.pollFirst() != null) { /* dropped */ }
         }
-        return when {
-            closed.get() -> -1
-            n >= 0 -> n
-            else -> throw IOException("AudioRecord read failed: $n")
-        }
-    }
-
-    /** Hands out the next frame of Opus packets, in as many reads as the caller needs. */
-    private fun readOpus(encoder: OpusEncoder, b: ByteArray, off: Int, len: Int): Int {
-        try {
-            while (framePos >= frame.size) {
-                if (closed.get()) return -1
-                val packet = ready.removeFirstOrNull() ?: encodeNext(encoder) ?: continue
-                frame = Opus.buildFrame(packet, sequence, timestamp, ssrc)
-                framePos = 0
-                sequence = (sequence + 1) and 0xFFFF
-                timestamp += Opus.FRAME_SAMPLES
-            }
-            val n = minOf(len, frame.size - framePos)
-            System.arraycopy(frame, framePos, b, off, n)
-            framePos += n
-            return n
-        } catch (e: IOException) {
-            throw e
-        } catch (e: Exception) {
-            // The encoder is released by close(), possibly while this thread is using it
+        while (framePos >= frame.size) {
             if (closed.get()) return -1
-            throw IOException("Opus encoding failed", e)
+            val chunk = try {
+                queue.poll(READ_POLL_MS, TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException()
+            }
+            if (chunk == null) {
+                // Nothing is waiting: has recording failed?
+                captureFailure?.let { throw it }
+                continue
+            }
+            frame = if (encoder != null) {
+                Opus.buildFrame(chunk, sequence, timestamp, ssrc).also {
+                    sequence = (sequence + 1) and 0xFFFF
+                    timestamp += Opus.FRAME_SAMPLES
+                }
+            } else {
+                chunk
+            }
+            framePos = 0
+        }
+        val n = minOf(len, frame.size - framePos)
+        System.arraycopy(frame, framePos, b, off, n)
+        framePos += n
+        return n
+    }
+
+    /** The capture thread: records 20 ms at a time (encodes it) and puts it in the queue. */
+    private fun captureLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+        val source = ByteArray(maxChunk)
+        val enc = encoder
+        try {
+            while (!closed.get()) {
+                var filled = 0
+                while (filled < maxChunk) {
+                    val n = record.read(source, filled, maxChunk - filled, AudioRecord.READ_BLOCKING)
+                    if (closed.get()) return
+                    if (n < 0) throw IOException("AudioRecord read failed: $n")
+                    filled += n
+                }
+                updatePaused()
+                if (paused) java.util.Arrays.fill(source, 0, maxChunk, 0.toByte())
+
+                if (enc == null) {
+                    enqueue(source.copyOf(maxChunk))
+                } else {
+                    enc.feed(source, maxChunk)
+                    val first = enc.poll(POLL_WAIT_US) ?: continue
+                    enqueue(first)
+                    while (true) enqueue(enc.poll(0) ?: break)
+                }
+            }
+        } catch (e: IOException) {
+            captureFailure = e
+        } catch (e: Exception) {
+            // The recording and the encoder are released by close(), possibly while this thread uses them
+            if (!closed.get()) captureFailure = IOException("Recording failed", e)
         }
     }
 
-    /** Records 20 ms, encodes it and returns the first packet that is ready (maybe none yet). */
-    private fun encodeNext(encoder: OpusEncoder): ByteArray? {
-        var filled = 0
-        while (filled < maxChunk) {
-            val n = record.read(frameSource, filled, maxChunk - filled, AudioRecord.READ_BLOCKING)
-            if (closed.get()) return null
-            if (n < 0) throw IOException("AudioRecord read failed: $n")
-            filled += n
-        }
-        updatePaused()
-        if (paused) java.util.Arrays.fill(frameSource, 0, maxChunk, 0.toByte())
+    private fun enqueue(chunk: ByteArray) {
+        queue.addLast(chunk)
+        var dropped = 0
+        while (queue.size > MAX_BACKLOG_CHUNKS && queue.pollFirst() != null) dropped++
+        if (dropped > 0) logDropped(dropped)
+    }
 
-        encoder.feed(frameSource, maxChunk)
-        val first = encoder.poll(POLL_WAIT_US) ?: return null
-        while (true) ready.addLast(encoder.poll(0) ?: break)
-        return first
+    private fun logDropped(chunks: Int) {
+        droppedChunks += chunks
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastDropLog >= DROP_LOG_INTERVAL_MS) {
+            Log.i(TAG, "The network was too slow, dropped ${droppedChunks * CHUNK_MS} ms of old microphone audio")
+            droppedChunks = 0
+            lastDropLog = now
+        }
     }
 
     /** Looks at the call state, but not more often than every [CHECK_INTERVAL_MS]. */
@@ -166,10 +214,14 @@ internal class MicInputStream private constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        runCatching { record.stop() }
+        runCatching { record.stop() } // wakes the capture thread, if it waits for audio
+        if (capture.isAlive && Thread.currentThread() !== capture) {
+            runCatching { capture.join(CAPTURE_JOIN_MS) }
+        }
         runCatching { echoCanceler?.release() }
         runCatching { encoder?.release() }
         runCatching { record.release() }
+        queue.clear()
         onClosed(this)
     }
 
@@ -177,6 +229,28 @@ internal class MicInputStream private constructor(
         private const val TAG = "MicInputStream"
         private const val BYTES_PER_SAMPLE = 2
         private const val CHECK_INTERVAL_MS = 250L
+
+        // Length of one chunk in the queue
+        private const val CHUNK_MS = 20
+
+        /**
+         * The longest the queue gets. It is what the network may stall without losing audio, and
+         * the most delay the microphone can get from that, as the computer cannot catch up.
+         */
+        private const val MAX_BACKLOG_MS = 200
+        private const val MAX_BACKLOG_CHUNKS = MAX_BACKLOG_MS / CHUNK_MS
+
+        // When the computer starts reading, only this much of what was recorded meanwhile is sent
+        private const val START_KEEP_CHUNKS = 2
+
+        // How long the reading side waits for audio before it looks at the recording again
+        private const val READ_POLL_MS = 100L
+
+        // How long close() waits for the capture thread to stop
+        private const val CAPTURE_JOIN_MS = 300L
+
+        // At most one log line about dropped audio per this interval
+        private const val DROP_LOG_INTERVAL_MS = 5000L
 
         // How long to wait for the encoder after feeding it 20 ms (a packet is due every 20 ms)
         private const val POLL_WAIT_US = 20_000L
@@ -219,8 +293,9 @@ internal class MicInputStream private constructor(
             for (rate in rates.distinct()) {
                 val minBuffer = AudioRecord.getMinBufferSize(rate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
                 if (minBuffer <= 0) continue
-                // ~100 ms, or the platform minimum if that is larger
-                val bufferSize = maxOf(minBuffer, channels * BYTES_PER_SAMPLE * (rate / 10))
+                // ~200 ms, or the platform minimum if that is larger: room for the capture thread
+                // to be late now and then
+                val bufferSize = maxOf(minBuffer, channels * BYTES_PER_SAMPLE * (rate / 5))
 
                 var record: AudioRecord? = null
                 try {
@@ -245,7 +320,7 @@ internal class MicInputStream private constructor(
                     val encoder = if (useOpus && rate == Opus.SAMPLE_RATE) createEncoder(channels) else null
                     return MicInputStream(
                         created, rate, channels, audioManager, attachEchoCanceler(created), encoder, onClosed
-                    )
+                    ).also { it.start() }
                 } catch (e: Exception) {
                     Log.w(TAG, "Could not record at $rate Hz", e)
                     lastError = e

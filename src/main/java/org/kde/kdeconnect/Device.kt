@@ -21,6 +21,7 @@ import androidx.annotation.WorkerThread
 import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import androidx.core.content.getSystemService
+import androidx.preference.PreferenceManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +42,7 @@ import org.kde.kdeconnect.helpers.TrustedDevices
 import org.kde.kdeconnect.plugins.Plugin
 import org.kde.kdeconnect.plugins.Plugin.Companion.getPluginKey
 import org.kde.kdeconnect.plugins.PluginFactory
+import org.kde.kdeconnect.plugins.audiostream.AudioSettings
 import org.kde.kdeconnect.ui.MainActivity
 import org.kde.kdeconnect_tp.R
 import java.io.IOException
@@ -666,6 +668,11 @@ class Device : PacketReceiver {
 
     fun isPluginEnabled(pluginKey: String): Boolean {
         val enabledByDefault = PluginFactory.getPluginInfo(pluginKey).isEnabledByDefault
+        // Audio stream and Phone microphone are switched on and off for all devices at once, in
+        // the advanced audio settings
+        AudioSettings.enabledKeyOf(pluginKey)?.let { key ->
+            return PreferenceManager.getDefaultSharedPreferences(context).getBoolean(key, enabledByDefault)
+        }
         return TrustedDevices.getDeviceSettings(context, deviceId).getBoolean(pluginKey, enabledByDefault)
     }
 

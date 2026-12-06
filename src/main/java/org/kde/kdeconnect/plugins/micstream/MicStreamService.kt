@@ -12,10 +12,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.net.wifi.WifiManager
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.getSystemService
 import org.kde.kdeconnect.KdeConnect
 import org.kde.kdeconnect.helpers.NotificationHelper
 import org.kde.kdeconnect_tp.R
@@ -27,6 +30,9 @@ import org.kde.kdeconnect_tp.R
 class MicStreamService : Service() {
 
     private var deviceId: String? = null
+
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -68,7 +74,45 @@ class MicStreamService : Service() {
 
         if (plugin == null || !plugin.beginStreaming(sampleRate, channels, onEnded = { stopSelf() })) {
             stopSelf()
+        } else {
+            acquireLocks()
         }
+    }
+
+    /** Keeps Wi-Fi and the CPU awake while the microphone is sent, also with the screen off. */
+    private fun acquireLocks() {
+        if (wifiLock != null || wakeLock != null) return
+
+        runCatching {
+            val wifi = applicationContext.getSystemService<WifiManager>()
+            if (wifi != null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wifi.createWifiLock(mode, "KDEConnect:MicStream").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        }.onFailure { Log.w(TAG, "Could not acquire Wi-Fi lock", it) }
+
+        runCatching {
+            val power = applicationContext.getSystemService<PowerManager>()
+            wakeLock = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KDEConnect:MicStream")?.apply {
+                setReferenceCounted(false)
+                acquire(MAX_WAKE_LOCK_MS)
+            }
+        }.onFailure { Log.w(TAG, "Could not acquire wake lock", it) }
+    }
+
+    private fun releaseLocks() {
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wifiLock = null
+        wakeLock = null
     }
 
     private fun buildNotification(deviceName: String): Notification {
@@ -93,12 +137,16 @@ class MicStreamService : Service() {
         KdeConnect.getInstance().getDevice(deviceId)
             ?.getPlugin(MicStreamPlugin::class.java)
             ?.endStreaming()
+        releaseLocks()
         super.onDestroy()
     }
 
     companion object {
         private const val TAG = "MicStreamService"
         private const val NOTIFICATION_ID = 0x4d1c // Arbitrary, must differ from the other notifications
+
+        // The wake lock is let go after this long, whatever happens
+        private const val MAX_WAKE_LOCK_MS = 6L * 60 * 60 * 1000
 
         private const val ACTION_START = "org.kde.kdeconnect.plugins.micstream.START"
         private const val ACTION_STOP = "org.kde.kdeconnect.plugins.micstream.STOP"

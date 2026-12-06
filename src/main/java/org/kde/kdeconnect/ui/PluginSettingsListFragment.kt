@@ -23,6 +23,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.kde.kdeconnect.DeviceStats
 import org.kde.kdeconnect.KdeConnect
 import org.kde.kdeconnect.plugins.PluginFactory
+import org.kde.kdeconnect.plugins.audiostream.AudioSettings
 import org.kde.kdeconnect_tp.R
 
 class PluginSettingsListFragment : PreferenceFragmentCompat() {
@@ -72,7 +73,8 @@ class PluginSettingsListFragment : PreferenceFragmentCompat() {
             return
         }
 
-        val plugins = PluginFactory.sortPluginList(device.supportedPlugins)
+        // Audio stream and Phone microphone are switched in the advanced audio settings instead
+        val plugins = PluginFactory.sortPluginList(device.supportedPlugins).filter { AudioSettings.enabledKeyOf(it) == null }
         for (pluginKey in plugins) {
             val pref = PluginPreference(preferenceManager.context, pluginKey, device, cb)
             preferenceScreen.addPreference(pref)

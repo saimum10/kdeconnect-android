@@ -5,6 +5,7 @@
  */
 package org.kde.kdeconnect.ui
 
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -116,6 +117,10 @@ class DeviceFragment : BaseFragment<ActivityDeviceBinding>() {
                     startActivity(intent)
                     true
                 }
+            }
+            menu.add(R.string.advanced_audio_settings).setOnMenuItemClickListener {
+                startActivity(Intent(requireActivity(), AdvancedAudioSettingsActivity::class.java))
+                true
             }
             if (device.isReachable) {
                 val builder = MaterialAlertDialogBuilder(requireContext())

@@ -15,6 +15,12 @@ device connects**: nothing streams and no virtual device exists while a switch i
 | Speaker | menu: *Play Audio on Phone* / *Stop Audio on Phone* | device page: switch *Play PC audio here* |
 | Microphone | menu: *Use Phone Microphone* / *Stop Phone Microphone* | device page: switch *Use as PC microphone* |
 
+The *Audio stream* and *Phone microphone* plugins themselves are switched on and off in the app's
+**Advanced audio settings** (3-dot menu of the main page and of a device page), for all devices at
+once; they are not in the plugin list of each device. They look like the rows of that list: name
+and description, a switch on the right, and while it is on a tap on the text opens the settings
+of the plugin.
+
 Either side can switch a feature on or off and the other side follows, so both always show the
 real state. A switch turns itself off when its stream ends or the device disconnects. If a request
 is not answered (15 s on the device, 20 s on the computer) the switch goes back off.
@@ -86,7 +92,7 @@ half a second:
 |---|---|---|
 | Buffer size | 100 ms | 50, 100, 200, 300, 400 or 500 ms of audio is queued before playing, and again after the audio ran out. With "Adaptive buffer" on it is the largest the buffer may become. |
 | Adaptive buffer | off | Starts at 100 ms (or the buffer size, if that is smaller). Only when the audio ran out (underrun) the buffer takes one step up (200, 300, 400, 500 ms), at most one step every 2 s and never above the chosen size. It never shrinks while streaming, so on a good network it stays small. |
-| Reduce delay | on | If more than about 60 ms beyond the buffer piles up, the audio is played at 1.2x speed (pitch unchanged) until only the buffer is left, then at normal speed again. Nothing is dropped, unless over 1 s extra piled up or the device can't change the speed. Off: the oldest audio is dropped when the queue grows past the buffer by 100 ms (or the buffer size, if that is more). |
+| Reduce delay | on | If even the lowest amount of audio that was ready (queued plus in the speaker) during a whole second was more than about 60 ms beyond the buffer, so not just a short burst, the audio is played at 1.2x speed (pitch unchanged) until only the buffer is left, then at normal speed again. Nothing is dropped, unless over 1 s extra piled up or the device can't change the speed. Off: the oldest audio is dropped when the queue grows past the buffer by 100 ms (or the buffer size, if that is more). |
 
 ## Device microphone -> computer (`micstream`)
 
@@ -108,6 +114,15 @@ the speaker output is not picked up again (skipped if the device has none). Andr
 app start recording while it is visible or after the user taps a notification, so a `start`
 request that arrives while the app is in the background shows a notification that has to be
 tapped.
+
+The service holds a Wi-Fi lock (low latency mode on Android 10+) and a partial wake lock while the
+microphone is sent, so the stream also works with the screen off. The microphone is recorded on a
+thread of its own with a priority for audio, into a queue of at most 200 ms (the `AudioRecord`
+buffer is 200 ms). Recording therefore goes on while the network is slow and the connection to the
+computer is held up. If the network stalls for longer than 200 ms, the oldest audio is dropped
+(logged): the computer cannot catch up on delay, so old audio would only make the microphone lag
+from then on. Audio recorded before the computer connects is dropped for the same reason, only the
+last 40 ms is sent.
 
 ## Phone calls
 
