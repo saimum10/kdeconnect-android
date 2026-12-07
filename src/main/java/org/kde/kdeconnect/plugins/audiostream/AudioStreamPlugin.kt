@@ -425,8 +425,8 @@ class AudioStreamPlugin : Plugin() {
                 )
                 .setBufferSizeInBytes(bufferSize)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-            // A track that has to play faster (reduce delay) can't use the low latency path
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !delayReduce) {
+            // Always the low latency path. If the platform refuses a speed change on it, setCatchUp falls back to dropping
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             }
             val audioTrack = trackBuilder.build()
@@ -859,7 +859,7 @@ class AudioStreamPlugin : Plugin() {
 
         // Reduce delay: speed up when even the lowest amount of audio ready during one window was
         // this much more than the buffer, back to normal speed when only this much more is left
-        private const val CONTROL_WINDOW_MS = 1000L
+        private const val CONTROL_WINDOW_MS = 300L
         private const val CATCHUP_START_MS = 60
         private const val CATCHUP_STOP_MS = 20
 

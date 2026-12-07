@@ -82,8 +82,8 @@ Computer (GSConnect): when the speaker is switched on it creates a virtual outpu
 over) and captures its monitor with `parec`. Switching off restores the previous output and removes
 the virtual output. Both can be turned off with the `virtual-sink` and `switch-output` plugin
 settings, in which case the monitor of the default output (`@DEFAULT_MONITOR@`) is streamed instead.
-Device (Android): `AudioTrack` playback (`PERFORMANCE_MODE_LOW_LATENCY` on Android 8+, unless
-"Reduce delay" is on) with audio focus, Wi-Fi and wake lock. The payload socket is read on its own
+Device (Android): `AudioTrack` playback (`PERFORMANCE_MODE_LOW_LATENCY` on Android 8+, always)
+with audio focus, Wi-Fi and wake lock. The payload socket is read on its own
 thread into a queue, which is the buffer. Its size and behaviour come from the app's
 **Advanced audio settings** (3-dot menu of the main page), which a running stream picks up within
 half a second:
@@ -92,7 +92,7 @@ half a second:
 |---|---|---|
 | Buffer size | 100 ms | 50, 100, 200, 300, 400 or 500 ms of audio is queued before playing, and again after the audio ran out. With "Adaptive buffer" on it is the largest the buffer may become. |
 | Adaptive buffer | off | Starts at 100 ms (or the buffer size, if that is smaller). Only when the audio ran out (underrun) the buffer takes one step up (200, 300, 400, 500 ms), at most one step every 2 s and never above the chosen size. It never shrinks while streaming, so on a good network it stays small. |
-| Reduce delay | on | If even the lowest amount of audio that was ready (queued plus in the speaker) during a whole second was more than about 60 ms beyond the buffer, so not just a short burst, the audio is played at 1.2x speed (pitch unchanged) until only the buffer is left, then at normal speed again. Nothing is dropped, unless over 1 s extra piled up or the device can't change the speed. Off: the oldest audio is dropped when the queue grows past the buffer by 100 ms (or the buffer size, if that is more). |
+| Reduce delay | on | If even the lowest amount of audio that was ready (queued plus in the speaker) during a whole 300 ms window was more than about 60 ms beyond the buffer, so not just a short burst, the audio is played at 1.2x speed (pitch unchanged) until only the buffer is left, then at normal speed again. Nothing is dropped, unless over 1 s extra piled up or the device can't change the speed. Off: the oldest audio is dropped when the queue grows past the buffer by 100 ms (or the buffer size, if that is more). |
 
 ## Device microphone -> computer (`micstream`)
 
