@@ -502,7 +502,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
     <string name="audio_adaptive_title">Adaptive buffer</string>
     <string name="audio_adaptive_summary">Starts with a small buffer (100 ms) and makes it bigger, one step at a time, only when the audio breaks up. On a good network the buffer stays small. The buffer size above is the most it can grow to.</string>
     <string name="audio_delay_reduce_title">Reduce delay</string>
-    <string name="audio_delay_reduce_summary">When audio piles up, play it a little faster (1.2x) until the delay is gone, instead of cutting it. Back to normal speed once caught up.</string>
+    <string name="audio_delay_reduce_summary">When audio piles up, play it faster (1.5x) until the delay is gone, instead of cutting it. Back to normal speed once caught up.</string>
     <string name="mute">Mute</string>
     <string name="all">All</string>
 

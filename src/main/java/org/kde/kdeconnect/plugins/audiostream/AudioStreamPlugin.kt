@@ -611,7 +611,7 @@ class AudioStreamPlugin : Plugin() {
          *
          * Playing starts to speed up only if even the lowest amount of audio that was ready
          * during a whole [CONTROL_WINDOW_MS] was too much, so a short burst from the network does
-         * not count. Going back to normal speed is checked all the time, because at 1.2x the extra
+         * not count. Going back to normal speed is checked all the time, because at 1.5x the extra
          * is worked off quickly and must not be played down into the buffer itself.
          */
         private fun controlCatchUp(audioTrack: AudioTrack, now: Long) {

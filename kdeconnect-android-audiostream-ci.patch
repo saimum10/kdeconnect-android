@@ -396,7 +396,7 @@ index 0000000..d14b01f
 +|---|---|---|
 +| Buffer size | 100 ms | 50, 100, 200, 300, 400 or 500 ms of audio is queued before playing, and again after the audio ran out. With "Adaptive buffer" on it is the largest the buffer may become. |
 +| Adaptive buffer | off | Starts at 100 ms (or the buffer size, if that is smaller). Only when the audio ran out (underrun) the buffer takes one step up (200, 300, 400, 500 ms), at most one step every 2 s and never above the chosen size. It never shrinks while streaming, so on a good network it stays small. |
-+| Reduce delay | on | If even the lowest amount of audio that was ready (queued plus in the speaker) during a whole 300 ms window was more than about 60 ms beyond the buffer, so not just a short burst, the audio is played at 1.2x speed (pitch unchanged) until only the buffer is left, then at normal speed again. Nothing is dropped, unless over 1 s extra piled up or the device can't change the speed. Off: the oldest audio is dropped when the queue grows past the buffer by 100 ms (or the buffer size, if that is more). |
++| Reduce delay | on | If even the lowest amount of audio that was ready (queued plus in the speaker) during a whole 300 ms window was more than about 60 ms beyond the buffer, so not just a short burst, the audio is played at 1.5x speed (pitch unchanged) until only the buffer is left, then at normal speed again. Nothing is dropped, unless over 1 s extra piled up or the device can't change the speed. Off: the oldest audio is dropped when the queue grows past the buffer by 100 ms (or the buffer size, if that is more). |
 +
 +## Device microphone -> computer (`micstream`)
 +
@@ -451,7 +451,7 @@ index 0000000..d14b01f
 +
 +There is no clock drift correction, but
 +the speaker stream cannot build up a delay: with "Reduce delay" on the device plays audio that
-+piled up at 1.2x speed until the delay is back to the buffer (the oldest audio is only dropped if
++piled up at 1.5x speed until the delay is back to the buffer (the oldest audio is only dropped if
 +over 1 s extra piled up); with it off the oldest audio is dropped when more than the buffer plus
 +100 ms is waiting. A network stall or a fast sender clock so costs a short speed up or cut instead
 +of a lasting delay. With
@@ -785,7 +785,7 @@ index 0000000..454d044
 +    const val ADAPTIVE_START_MS = 100
 +
 +    /** Playback speed while catching up with audio that piled up. */
-+    const val CATCHUP_SPEED = 1.2f
++    const val CATCHUP_SPEED = 1.5f
 +
 +    /**
 +     * The key of the on/off switch of these two plugins in the advanced audio settings, null for
@@ -1432,7 +1432,7 @@ index 0000000..d659792
 +         *
 +         * Playing starts to speed up only if even the lowest amount of audio that was ready
 +         * during a whole [CONTROL_WINDOW_MS] was too much, so a short burst from the network does
-+         * not count. Going back to normal speed is checked all the time, because at 1.2x the extra
++         * not count. Going back to normal speed is checked all the time, because at 1.5x the extra
 +         * is worked off quickly and must not be played down into the buffer itself.
 +         */
 +        private fun controlCatchUp(audioTrack: AudioTrack, now: Long) {
@@ -3402,7 +3402,7 @@ index 77cb597..8981d63 100644
 +    <string name="audio_adaptive_title">Adaptive buffer</string>
 +    <string name="audio_adaptive_summary">Starts with a small buffer (100 ms) and makes it bigger, one step at a time, only when the audio breaks up. On a good network the buffer stays small. The buffer size above is the most it can grow to.</string>
 +    <string name="audio_delay_reduce_title">Reduce delay</string>
-+    <string name="audio_delay_reduce_summary">When audio piles up, play it a little faster (1.2x) until the delay is gone, instead of cutting it. Back to normal speed once caught up.</string>
++    <string name="audio_delay_reduce_summary">When audio piles up, play it faster (1.5x) until the delay is gone, instead of cutting it. Back to normal speed once caught up.</string>
      <string name="mute">Mute</string>
      <string name="all">All</string>
  

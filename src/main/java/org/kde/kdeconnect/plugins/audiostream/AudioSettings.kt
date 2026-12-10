@@ -47,7 +47,7 @@ object AudioSettings {
     const val ADAPTIVE_START_MS = 100
 
     /** Playback speed while catching up with audio that piled up. */
-    const val CATCHUP_SPEED = 1.2f
+    const val CATCHUP_SPEED = 1.5f
 
     /**
      * The key of the on/off switch of these two plugins in the advanced audio settings, null for

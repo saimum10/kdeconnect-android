@@ -92,7 +92,7 @@ half a second:
 |---|---|---|
 | Buffer size | 100 ms | 50, 100, 200, 300, 400 or 500 ms of audio is queued before playing, and again after the audio ran out. With "Adaptive buffer" on it is the largest the buffer may become. |
 | Adaptive buffer | off | Starts at 100 ms (or the buffer size, if that is smaller). Only when the audio ran out (underrun) the buffer takes one step up (200, 300, 400, 500 ms), at most one step every 2 s and never above the chosen size. It never shrinks while streaming, so on a good network it stays small. |
-| Reduce delay | on | If even the lowest amount of audio that was ready (queued plus in the speaker) during a whole 300 ms window was more than about 60 ms beyond the buffer, so not just a short burst, the audio is played at 1.2x speed (pitch unchanged) until only the buffer is left, then at normal speed again. Nothing is dropped, unless over 1 s extra piled up or the device can't change the speed. Off: the oldest audio is dropped when the queue grows past the buffer by 100 ms (or the buffer size, if that is more). |
+| Reduce delay | on | If even the lowest amount of audio that was ready (queued plus in the speaker) during a whole 300 ms window was more than about 60 ms beyond the buffer, so not just a short burst, the audio is played at 1.5x speed (pitch unchanged) until only the buffer is left, then at normal speed again. Nothing is dropped, unless over 1 s extra piled up or the device can't change the speed. Off: the oldest audio is dropped when the queue grows past the buffer by 100 ms (or the buffer size, if that is more). |
 
 ## Device microphone -> computer (`micstream`)
 
@@ -147,7 +147,7 @@ Android 6+, RECORD_AUDIO permission for the microphone; Android 10+ to send the 
 
 There is no clock drift correction, but
 the speaker stream cannot build up a delay: with "Reduce delay" on the device plays audio that
-piled up at 1.2x speed until the delay is back to the buffer (the oldest audio is only dropped if
+piled up at 1.5x speed until the delay is back to the buffer (the oldest audio is only dropped if
 over 1 s extra piled up); with it off the oldest audio is dropped when more than the buffer plus
 100 ms is waiting. A network stall or a fast sender clock so costs a short speed up or cut instead
 of a lasting delay. With
