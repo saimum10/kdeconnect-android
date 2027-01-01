@@ -1,0 +1,3502 @@
+diff --git a/.github/workflows/build-apk.yml b/.github/workflows/build-apk.yml
+new file mode 100644
+index 0000000..8cbb7a0
+--- /dev/null
++++ b/.github/workflows/build-apk.yml
+@@ -0,0 +1,100 @@
++# Builds the KDE Connect Android app (with the audiostream/micstream patches).
++#
++#   - push to main/master, PRs, manual run -> APK(s) uploaded as workflow artifacts
++#   - called by release.yml                -> same build, then release.yml publishes it
++#
++# Without signing secrets : only the DEBUG apk is built.
++#   Application id org.kde.kdeconnect_tp.debug (installs next to the official app).
++# With signing secrets    : the RELEASE apk (R8, zipaligned, signed with YOUR key) is
++#   built too. Application id org.kde.kdeconnect_tp (same as the official app, so
++#   uninstall the official KDE Connect first).
++#
++# Secrets (Settings -> Secrets and variables -> Actions):
++#   KEYSTORE_BASE64    base64 of your .jks/.keystore   (base64 -w0 release.jks)
++#   KEYSTORE_PASSWORD
++#   KEY_ALIAS
++#   KEY_PASSWORD       (optional, defaults to KEYSTORE_PASSWORD)
++
++name: Build APK
++
++on:
++  push:
++    branches: [main, master]
++  pull_request:
++  workflow_dispatch:
++  workflow_call:
++
++permissions:
++  contents: read
++
++jobs:
++  build:
++    runs-on: ubuntu-latest
++    timeout-minutes: 60
++    env:
++      # Secrets can't be tested in a step-level `if:`, so expose just a true/false flag.
++      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
++    steps:
++      - uses: actions/checkout@v6
++
++      - uses: actions/setup-java@v5
++        with:
++          distribution: temurin
++          java-version: '21'
++
++      - name: Set up Android SDK
++        uses: android-actions/setup-android@v3
++        with:
++          # The action's default 'tools platform-tools' fails: Google removed the
++          # legacy 'tools' package ("Failed to find package 'tools'", exit code 1).
++          packages: platform-tools
++
++      - name: Set up Gradle
++        uses: gradle/actions/setup-gradle@v5
++
++      - name: Build debug APK
++        run: |
++          chmod +x ./gradlew
++          ./gradlew --no-daemon --console=plain assembleDebug
++
++      - name: Collect debug APK
++        run: |
++          mkdir -p dist
++          cp build/outputs/apk/debug/*.apk dist/kdeconnect-audiostream-debug.apk
++
++      - name: Build release APK
++        if: env.HAS_KEYSTORE == 'true'
++        run: ./gradlew --no-daemon --console=plain assembleRelease
++
++      - name: Align and sign release APK
++        if: env.HAS_KEYSTORE == 'true'
++        env:
++          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
++          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
++          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
++          K_PASS: ${{ secrets.KEY_PASSWORD }}
++        run: |
++          set -euo pipefail
++          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)"
++          UNSIGNED="$(ls build/outputs/apk/release/*.apk | head -n1)"
++          KS="$RUNNER_TEMP/release.keystore"
++          export K_PASS="${K_PASS:-$KS_PASS}"
++
++          echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
++
++          "$BT/zipalign" -p -f 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
++          "$BT/apksigner" sign \
++            --ks "$KS" --ks-pass env:KS_PASS \
++            --ks-key-alias "$KEY_ALIAS" --key-pass env:K_PASS \
++            --out dist/kdeconnect-audiostream-release.apk \
++            "$RUNNER_TEMP/aligned.apk"
++          "$BT/apksigner" verify --verbose dist/kdeconnect-audiostream-release.apk
++
++          rm -f "$KS"
++
++      - name: Upload APKs
++        uses: actions/upload-artifact@v5
++        with:
++          name: kdeconnect-audiostream-apk
++          path: dist/*.apk
++          if-no-files-found: error
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+new file mode 100644
+index 0000000..2fb6fce
+--- /dev/null
++++ b/.github/workflows/release.yml
+@@ -0,0 +1,69 @@
++# Manual release: Actions -> Release -> Run workflow -> enter a tag (e.g. v1.37.3-audio1).
++#
++# Builds the APK(s) via build-apk.yml, then creates the tag on the built commit and
++# publishes a GitHub Release with the APK(s) attached:
++#   - no signing secrets : debug APK only
++#   - signing secrets    : debug APK + signed release APK
++#
++# No need to create or push the tag yourself. Run it from the branch you want to release.
++
++name: Release
++
++on:
++  workflow_dispatch:
++    inputs:
++      tag:
++        description: 'New release tag (e.g. v1.37.3-audio1)'
++        required: true
++        type: string
++
++permissions:
++  contents: read
++
++concurrency:
++  group: release
++  cancel-in-progress: false
++
++jobs:
++  check:
++    runs-on: ubuntu-latest
++    steps:
++      - name: Validate tag
++        env:
++          TAG: ${{ inputs.tag }}
++          GH_TOKEN: ${{ github.token }}
++        run: |
++          set -euo pipefail
++          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
++            echo "::error::Invalid tag '$TAG' (use only letters, digits, '.', '_' and '-')"
++            exit 1
++          fi
++          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
++            echo "::error::Tag '$TAG' already exists. Pick a new tag."
++            exit 1
++          fi
++
++  build:
++    needs: check
++    uses: ./.github/workflows/build-apk.yml
++    secrets: inherit
++
++  publish:
++    needs: build
++    runs-on: ubuntu-latest
++    permissions:
++      contents: write
++    steps:
++      - uses: actions/download-artifact@v5
++        with:
++          name: kdeconnect-audiostream-apk
++
++      - name: Create tag and publish release
++        uses: softprops/action-gh-release@v2
++        with:
++          tag_name: ${{ inputs.tag }}
++          target_commitish: ${{ github.sha }}
++          # Debug APK always exists; the release APK only when signing secrets are set.
++          files: '*.apk'
++          fail_on_unmatched_files: true
++          generate_release_notes: true
+diff --git a/.gitlab-ci.yml b/.gitlab-ci.yml
+deleted file mode 100644
+index 61128e9..0000000
+--- a/.gitlab-ci.yml
++++ /dev/null
+@@ -1,40 +0,0 @@
+-# SPDX-FileCopyrightText: 2023 Nicolas Fella <nicolas.fella@gmx.de>
+-# SPDX-FileCopyrightText: 2023 Simon Redman <simon@ergotech.com>
+-# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+-#
+-# Test this pipeline locally by:
+-# - Set up Docker on your machine, if not already set up
+-# - Set up gitlab-runner, as described here: https://stackoverflow.com/a/52724374
+-# - Run `gitlab-runner exec docker --docker-privileged buildLintAndTest`
+-
+-variables:
+-  # Version from https://developer.android.com/studio#command-line-tools-only
+-  ANDROID_SDK_TOOLS:   "15859902"
+-
+-default:
+-  tags:
+-    - Linux
+-  image: ubuntu:26.04
+-  before_script:
+-    # Install Java and Android SDK
+-    - apt-get --quiet update --yes
+-    - apt-get --quiet install --yes wget tar unzip openjdk-21-jdk-headless
+-    - wget --no-verbose -O android-sdk.zip "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_SDK_TOOLS}_latest.zip"
+-    # Create ANDROID_HOME structure
+-    - mkdir -p sdk/cmdline-tools
+-    - unzip android-sdk.zip
+-    - mv cmdline-tools sdk/cmdline-tools/latest
+-    - export ANDROID_HOME=$PWD/sdk
+-    - export PATH=$PATH:$PWD/sdk/cmdline-tools/latest/bin
+-    - (yes || true) | sdkmanager --licenses
+-
+-stages:
+-  - buildLintAndTest
+-
+-buildLintAndTest:
+-  stage: buildLintAndTest
+-  script:
+-    - ./gradlew --no-daemon -Pci --console=plain assembleDebug lintDebug testDebugUnitTest
+-  artifacts:
+-    paths:
+-    - build/outputs/
+diff --git a/.gitlab/merge_request_templates/Bugfix.md b/.gitlab/merge_request_templates/Bugfix.md
+deleted file mode 100644
+index 35dfb50..0000000
+--- a/.gitlab/merge_request_templates/Bugfix.md
++++ /dev/null
+@@ -1,32 +0,0 @@
+-## Summary
+-
+-Add a description of your merge request here. What does your new feature do?
+-
+-Describe in detail what your patch does, why it does that, etc. Merge requests
+-without an adequate description are difficult to review, and probably we will
+-ask for more information!
+-
+-Please also keep this description up-to-date with any discussion that takes
+-place so that reviewers can understand your intent. This is especially
+-important if they didn't participate in the discussion.
+-
+-Make sure to remove this comment when you are done.
+-
+-Fill in the following lines as appropriate to automatically close GitLab issue or Bugzilla bugs
+-Fixes <!-- Gitlab Issue Number -->
+-BUG: <!-- bugzilla bug -->
+-
+-## Test Plan
+-
+-### Before:
+-Add a quick description of the (buggy) behavior of the app before this fix
+-This section does not need to be too detailed because it should mostly be
+-covered by the bug report and the summary. Just share the steps for how to
+-reproduce the bug.
+-
+-### After:
+-Add a more detailed description of how to exercise the new behavior, showing
+-that the bug has been fixed. If any other behavior has been changed, share
+-the steps to verify that the new behavior doesn't have any regressions.
+-
+-/label ~bugfix
+diff --git a/.gitlab/merge_request_templates/Feature.md b/.gitlab/merge_request_templates/Feature.md
+deleted file mode 100644
+index d9686cf..0000000
+--- a/.gitlab/merge_request_templates/Feature.md
++++ /dev/null
+@@ -1,27 +0,0 @@
+-## Summary
+-
+-Add a description of your merge request here. What does your new feature do?
+-
+-Describe in detail what your patch does, why it does that, etc. Merge requests
+-without an adequate description are difficult to review, and probably we will
+-ask for more information!
+-
+-Please also keep this description up-to-date with any discussion that takes
+-place so that reviewers can understand your intent. This is especially
+-important if they didn't participate in the discussion.
+-
+-Make sure to remove this comment when you are done.
+-
+-Implements <!-- GitLab Issue Number -->
+-
+-## Test Plan
+-
+-Add a description of how to test your patch here. Tell us how to use the new
+-feature and what we should be seeing. If applicable, it is great to include
+-screenshots, either here or in the Summary section.
+-
+-It can be difficult to understand a new feature from the text description in
+-the summary, so put enough detail here that so that we can understand how to run
+-the new feature and we can play with it ourselves to understand it.
+-
+-/label ~feature
+diff --git a/AUDIOSTREAM.md b/AUDIOSTREAM.md
+new file mode 100644
+index 0000000..d14b01f
+--- /dev/null
++++ b/AUDIOSTREAM.md
+@@ -0,0 +1,154 @@
++# Audio streaming extensions
++
++Custom KDE Connect protocol extensions. Stock KDE Connect ignores these packet types.
++Both use the normal KDE Connect payload socket (TLS, ports 1739-1764) with an
++endless payload (`payloadSize = -1`) of raw PCM (signed 16 bit little endian) or Opus, see
++[Codecs](#codecs-pcm-or-opus). PCM is the default.
++
++## On/off switches
++
++Speaker and microphone are two independent switches. Both are **off by default, every time the
++device connects**: nothing streams and no virtual device exists while a switch is off.
++
++| | Computer (GSConnect) | Device (Android) |
++|---|---|---|
++| Speaker | menu: *Play Audio on Phone* / *Stop Audio on Phone* | device page: switch *Play PC audio here* |
++| Microphone | menu: *Use Phone Microphone* / *Stop Phone Microphone* | device page: switch *Use as PC microphone* |
++
++The *Audio stream* and *Phone microphone* plugins themselves are switched on and off in the app's
++**Advanced audio settings** (3-dot menu of the main page and of a device page), for all devices at
++once; they are not in the plugin list of each device. They look like the rows of that list: name
++and description, a switch on the right, and while it is on a tap on the text opens the settings
++of the plugin.
++
++Either side can switch a feature on or off and the other side follows, so both always show the
++real state. A switch turns itself off when its stream ends or the device disconnects. If a request
++is not answered (15 s on the device, 20 s on the computer) the switch goes back off.
++
++## Codecs (PCM or Opus)
++
++Speaker and microphone each have a `codec` setting: `pcm` (default, uncompressed, about 1.5 Mbit/s
++for the stereo speaker stream) or `opus` (compressed, 96 kbit/s for the speaker and 32 kbit/s for
++the microphone). They are independent, eg. Opus for the speaker and PCM for the microphone.
++
++* Computer: device preferences under *Sharing*, *Phone speaker codec* and *Phone microphone codec*
++  (settings `codec` of the AudioStream and MicStream plugins).
++* Device: *Speaker codec* and *Microphone codec* in the app's **Advanced audio settings** (3-dot
++  menu of the main page). Unlike the plugin settings they replace, they are the same for all
++  paired devices; a codec chosen earlier in a plugin setting is taken over once.
++* **Both sides keep the setting equal**: change it on one and the other follows, the same as with
++  the on/off switches. The computer asks for the device's value when it connects, so the value on
++  the device wins then. A change made while the device is not connected is replaced by the
++  device's value the next time it connects.
++* The sender encodes, the receiver decodes by the `encoding` field of the stream packet, so a
++  stream always plays, whatever the receiver's own setting is. A change applies to the next
++  stream, not to one that is running.
++
++| Direction | Type | Body |
++|---|---|---|
++| computer <-> device | `kdeconnect.audiostream.codec` | `codec` (`pcm` or `opus`) sets the speaker codec on the other side; `request: true` asks for it |
++| computer <-> device | `kdeconnect.micstream.codec` | the same for the microphone codec |
++
++**Opus on the wire**: `encoding` is `opus`, `sampleRate` is always 48000. There is no container.
++It is the framing of RFC 4571: every 20 ms Opus packet is an RTP packet (version 2, payload type
++96, 48000 Hz clock, no extensions) preceded by its length as a 16 bit big endian number.
++
++* Computer: GStreamer (`gst-launch-1.0`) does the encoding and decoding. For the speaker,
++  `parec` -> `gst-launch-1.0` (`opusenc`, `rtpopuspay`, `rtpstreampay`) -> device. For the
++  microphone, device -> `gst-launch-1.0` (`rtpstreamdepay`, `rtpopusdepay`, `opusdec`) -> the
++  virtual microphone. Nothing else changes, the audio server still gets raw PCM.
++* Device: Android's `MediaCodec`, so no extra library. Decoding (speaker) works on every supported
++  Android version. Encoding (microphone) is only there from Android 10. Echo cancellation happens
++  before encoding.
++* If a side cannot do Opus the stream is PCM and the user is told, the setting is not changed:
++  * computer without GStreamer (or without the opus/rtp plugins) and Opus chosen for the
++    speaker: the speaker stream is PCM, with a notification;
++  * Android 9 or older, or a device without an Opus encoder, and Opus chosen for the microphone:
++    the microphone stream is PCM;
++  * computer without GStreamer receiving an Opus microphone stream: the stream is refused, the
++    device is told to stop, and a notification asks to install GStreamer or to choose PCM.
++
++## Computer audio -> device speaker (`audiostream`)
++
++| Direction | Type | Body | Payload |
++|---|---|---|---|
++| computer -> device | `kdeconnect.audiostream` | `sampleRate` (48000), `channels` (2), `encoding` (`pcm_s16le` or `opus`) | PCM or Opus stream |
++| computer -> device | `kdeconnect.audiostream` | `stop: true` | none |
++| device -> computer | `kdeconnect.audiostream.request` | `start: true` | none |
++| device -> computer | `kdeconnect.audiostream.request` | `stop: true` | none |
++
++Computer (GSConnect): when the speaker is switched on it creates a virtual output
++"<device> Speaker" (`module-null-sink`), makes it the default output (playing streams are moved
++over) and captures its monitor with `parec`. Switching off restores the previous output and removes
++the virtual output. Both can be turned off with the `virtual-sink` and `switch-output` plugin
++settings, in which case the monitor of the default output (`@DEFAULT_MONITOR@`) is streamed instead.
++Device (Android): `AudioTrack` playback (`PERFORMANCE_MODE_LOW_LATENCY` on Android 8+, always)
++with audio focus, Wi-Fi and wake lock. The payload socket is read on its own
++thread into a queue, which is the buffer. Its size and behaviour come from the app's
++**Advanced audio settings** (3-dot menu of the main page), which a running stream picks up within
++half a second:
++
++| Setting | Default | Meaning |
++|---|---|---|
++| Buffer size | 100 ms | 50, 100, 200, 300, 400 or 500 ms of audio is queued before playing, and again after the audio ran out. With "Adaptive buffer" on it is the largest the buffer may become. |
++| Adaptive buffer | off | Starts at 100 ms (or the buffer size, if that is smaller). Only when the audio ran out (underrun) the buffer takes one step up (200, 300, 400, 500 ms), at most one step every 2 s and never above the chosen size. It never shrinks while streaming, so on a good network it stays small. |
++| Reduce delay | on | If even the lowest amount of audio that was ready (queued plus in the speaker) during a whole 300 ms window was more than about 60 ms beyond the buffer, so not just a short burst, the audio is played at 1.5x speed (pitch unchanged) until only the buffer is left, then at normal speed again. Nothing is dropped, unless over 1 s extra piled up or the device can't change the speed. Off: the oldest audio is dropped when the queue grows past the buffer by 100 ms (or the buffer size, if that is more). |
++
++## Device microphone -> computer (`micstream`)
++
++| Direction | Type | Body | Payload |
++|---|---|---|---|
++| device -> computer | `kdeconnect.micstream` | `sampleRate`, `channels` (1), `encoding` (`pcm_s16le` or `opus`) | PCM or Opus stream |
++| computer -> device | `kdeconnect.micstream.request` | `start: true`, optional `sampleRate`, `channels` | none |
++| computer -> device | `kdeconnect.micstream.request` | `stop: true` | none |
++
++The device may also start streaming on its own (switch on the device page); the computer then
++treats the microphone as switched on.
++
++Computer (GSConnect): when the stream starts it creates a virtual input "Phone Microphone"
++(`module-null-sink` + `module-remap-source`) and plays the stream into it with `pacat`. The input is
++removed again when the stream ends.
++Device (Android): `AudioRecord` inside `MicStreamService`, a foreground service of type
++`microphone`, using the voice communication source and the platform's `AcousticEchoCanceler` so
++the speaker output is not picked up again (skipped if the device has none). Android only lets an
++app start recording while it is visible or after the user taps a notification, so a `start`
++request that arrives while the app is in the background shows a notification that has to be
++tapped.
++
++The service holds a Wi-Fi lock (low latency mode on Android 10+) and a partial wake lock while the
++microphone is sent, so the stream also works with the screen off. The microphone is recorded on a
++thread of its own with a priority for audio, into a queue of at most 200 ms (the `AudioRecord`
++buffer is 200 ms). Recording therefore goes on while the network is slow and the connection to the
++computer is held up. If the network stalls for longer than 200 ms, the oldest audio is dropped
++(logged): the computer cannot catch up on delay, so old audio would only make the microphone lag
++from then on. Audio recorded before the computer connects is dropped for the same reason, only the
++last 40 ms is sent.
++
++## Phone calls
++
++* Microphone: while a call rings or is active, or Android silences the recording (it does that
++  during calls), the stream stays open but only zeros are sent, so nothing of the call reaches the
++  computer. The computer is not notified and just hears silence. When the call is over the audio
++  continues by itself.
++* Speaker: a short focus loss (notification, call on most phones) pauses playback and resumes
++  it. If the phone app takes the audio focus permanently for a call, playback waits and resumes
++  when the call ends. If no call shows up within 2 seconds the stream is stopped, as before.
++* Not tested on real devices or with every dialer. If Android invalidates the recorder after a
++  call, the microphone stream ends and has to be started again.
++
++## Requirements
++
++Computer: `sudo apt install pulseaudio-utils` (`parec`, `pacat`, `pactl`; also with PipeWire
++through pipewire-pulse). For Opus also `sudo apt install gstreamer1.0-tools
++gstreamer1.0-plugins-base gstreamer1.0-plugins-good` (only used while Opus is chosen). Device:
++Android 6+, RECORD_AUDIO permission for the microphone; Android 10+ to send the microphone as Opus.
++
++## Known limitations
++
++There is no clock drift correction, but
++the speaker stream cannot build up a delay: with "Reduce delay" on the device plays audio that
++piled up at 1.5x speed until the delay is back to the buffer (the oldest audio is only dropped if
++over 1 s extra piled up); with it off the oldest audio is dropped when more than the buffer plus
++100 ms is waiting. A network stall or a fast sender clock so costs a short speed up or cut instead
++of a lasting delay. With
++several paired devices each gets its own virtual output, but only one stream can own the default output.
+diff --git a/src/main/AndroidManifest.xml b/src/main/AndroidManifest.xml
+index 08fdc11..6e08271 100644
+--- a/src/main/AndroidManifest.xml
++++ b/src/main/AndroidManifest.xml
+@@ -68,6 +68,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+     <uses-permission android:name="android.permission.READ_LOGS" tools:ignore="ProtectedPermissions" />
+     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+     <uses-permission android:name="android.permission.CAMERA" />
+@@ -103,6 +104,11 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+             android:enabled="true"
+             android:exported="true" />
+ 
++        <service
++            android:name="org.kde.kdeconnect.plugins.micstream.MicStreamService"
++            android:foregroundServiceType="microphone"
++            android:exported="false" />
++
+         <service
+             android:name="org.kde.kdeconnect.BackgroundService"
+             android:foregroundServiceType="connectedDevice"
+@@ -430,6 +436,16 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+                 android:value="org.kde.kdeconnect.ui.MainActivity" />
+         </activity>
+ 
++        <activity
++            android:name="org.kde.kdeconnect.ui.AdvancedAudioSettingsActivity"
++            android:label="@string/advanced_audio_settings"
++            android:exported="false"
++            android:parentActivityName="org.kde.kdeconnect.ui.MainActivity">
++            <meta-data
++                android:name="android.support.PARENT_ACTIVITY"
++                android:value="org.kde.kdeconnect.ui.MainActivity" />
++        </activity>
++
+         <activity
+             android:name="org.kde.kdeconnect.ui.about.EasterEggActivity"
+             android:label="@string/easter_egg"
+diff --git a/src/main/java/org/kde/kdeconnect/BackgroundService.kt b/src/main/java/org/kde/kdeconnect/BackgroundService.kt
+index 56a197a..72717e7 100644
+--- a/src/main/java/org/kde/kdeconnect/BackgroundService.kt
++++ b/src/main/java/org/kde/kdeconnect/BackgroundService.kt
+@@ -12,6 +12,7 @@ import android.app.Service
+ import android.content.Context
+ import android.content.Intent
+ import android.content.IntentFilter
++import android.content.SharedPreferences
+ import android.content.pm.ServiceInfo
+ import android.net.ConnectivityManager
+ import android.net.ConnectivityManager.NetworkCallback
+@@ -19,7 +20,9 @@ import android.net.Network
+ import android.net.NetworkCapabilities
+ import android.net.NetworkRequest
+ import android.os.Build
++import android.os.Handler
+ import android.os.IBinder
++import android.os.Looper
+ import android.util.Log
+ import androidx.annotation.MainThread
+ import androidx.core.app.NotificationCompat
+@@ -28,6 +31,7 @@ import androidx.core.content.ContextCompat
+ import androidx.core.content.getSystemService
+ import androidx.lifecycle.LiveData
+ import androidx.lifecycle.MutableLiveData
++import androidx.preference.PreferenceManager
+ import org.kde.kdeconnect.backends.BaseLinkProvider
+ import org.kde.kdeconnect.backends.BaseLinkProvider.ConnectionReceiver
+ import org.kde.kdeconnect.backends.bluetooth.BluetoothLinkProvider
+@@ -39,6 +43,7 @@ import org.kde.kdeconnect.plugins.runcommand.RunCommandActivity
+ import org.kde.kdeconnect.plugins.runcommand.RunCommandPlugin
+ import org.kde.kdeconnect.plugins.share.SendFileActivity
+ import org.kde.kdeconnect.ui.MainActivity
++import org.kde.kdeconnect.ui.SettingsFragment
+ import org.kde.kdeconnect_tp.R
+ 
+ /**
+@@ -46,6 +51,8 @@ import org.kde.kdeconnect_tp.R
+  * - Keeps the app running by creating a foreground notification.
+  * - Holds references to the active LinkProviders, but doesn't handle the DeviceLink those create (the KdeConnect class does that).
+  * - Listens for network connectivity changes and tells the LinkProviders to re-check for devices.
++ * It stops itself when no device has been connected for a while (a setting, see
++ * [updateIdleTimer]).
+  * It can be started by the KdeConnectBroadcastReceiver on some events or when the MainActivity is launched.
+  */
+ class BackgroundService : Service() {
+@@ -60,6 +67,69 @@ class BackgroundService : Service() {
+     val isConnectedToNonCellularNetwork: LiveData<Boolean>
+         field = MutableLiveData<Boolean>()
+ 
++    private val mainHandler = Handler(Looper.getMainLooper())
++
++    /** True while [idleStop] is waiting to be run */
++    private var idleStopScheduled = false
++
++    private val idleStop = Runnable {
++        idleStopScheduled = false
++        if (shouldStopWhenIdle()) {
++            Log.i(TAG, "No device was connected for a while, stopping")
++            stopForeground(true) // Pass STOP_FOREGROUND_REMOVE instead of true when we only support API 24+
++            stopSelf()
++        }
++    }
++
++    // Held here because SharedPreferences only keeps its listeners weakly
++    private val idleStopPreferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
++        if (key == SettingsFragment.KEY_IDLE_STOP_ENABLED || key == SettingsFragment.KEY_IDLE_STOP_MINUTES) {
++            mainHandler.post { updateIdleTimer(restart = true) }
++        }
++    }
++
++    private fun isIdleStopEnabled(): Boolean =
++        PreferenceManager.getDefaultSharedPreferences(this)
++            .getBoolean(SettingsFragment.KEY_IDLE_STOP_ENABLED, SettingsFragment.IDLE_STOP_DEFAULT_ENABLED)
++
++    private fun idleStopDelayMs(): Long {
++        val minutes = PreferenceManager.getDefaultSharedPreferences(this)
++            .getString(SettingsFragment.KEY_IDLE_STOP_MINUTES, null)?.toIntOrNull()
++            ?: SettingsFragment.IDLE_STOP_DEFAULT_MINUTES
++        return minutes * 60_000L
++    }
++
++    private fun hasConnectedDevice(): Boolean =
++        applicationInstance.devices.values.any { it.isReachable && it.isPaired }
++
++    /** Whether the service should be running no longer: no device is connected. */
++    private fun shouldStopWhenIdle(): Boolean =
++        isIdleStopEnabled() && !hasConnectedDevice()
++
++    /**
++     * Starts the countdown to stopping the service while [shouldStopWhenIdle] is true, and
++     * cancels it otherwise. A countdown that is running goes on, unless [restart] is set (the
++     * setting was switched).
++     */
++    @MainThread
++    private fun updateIdleTimer(restart: Boolean = false) {
++        if (!shouldStopWhenIdle()) {
++            mainHandler.removeCallbacks(idleStop)
++            idleStopScheduled = false
++            return
++        }
++        if (idleStopScheduled && !restart) return
++        mainHandler.removeCallbacks(idleStop)
++        mainHandler.postDelayed(idleStop, idleStopDelayMs())
++        idleStopScheduled = true
++    }
++
++    private fun onDeviceListChanged() {
++        updateForegroundNotification()
++        // Called from other threads
++        mainHandler.post { updateIdleTimer() }
++    }
++
+     fun updateForegroundNotification() {
+         if (NotificationHelper.isPersistentNotificationEnabled(this)) {
+             // Update the foreground notification with the currently connected device list
+@@ -105,7 +175,7 @@ class BackgroundService : Service() {
+         this.applicationInstance = KdeConnect.getInstance()
+         instance = this
+ 
+-        KdeConnect.getInstance().addDeviceListChangedCallback("BackgroundService", this::updateForegroundNotification)
++        KdeConnect.getInstance().addDeviceListChangedCallback("BackgroundService", this::onDeviceListChanged)
+ 
+         // Register screen on listener
+         val filter = IntentFilter(Intent.ACTION_SCREEN_ON)
+@@ -153,6 +223,10 @@ class BackgroundService : Service() {
+             linkProvider.onStart()
+         }
+         initialized = true
++
++        PreferenceManager.getDefaultSharedPreferences(this)
++            .registerOnSharedPreferenceChangeListener(idleStopPreferenceListener)
++        updateIdleTimer()
+     }
+ 
+     fun changePersistentNotificationVisibility(visible: Boolean) {
+@@ -254,6 +328,10 @@ class BackgroundService : Service() {
+             linkProvider.onStop()
+         }
+         KdeConnect.getInstance().removeDeviceListChangedCallback("BackgroundService")
++        PreferenceManager.getDefaultSharedPreferences(this)
++            .unregisterOnSharedPreferenceChangeListener(idleStopPreferenceListener)
++        mainHandler.removeCallbacks(idleStop)
++        idleStopScheduled = false
+         screenOnReceiver?.let { unregisterReceiver(it) }
+         screenOnReceiver = null
+         networkCallback?.let { getSystemService<ConnectivityManager>()?.unregisterNetworkCallback(it) }
+@@ -279,6 +357,8 @@ class BackgroundService : Service() {
+                 startForeground(FOREGROUND_NOTIFICATION_ID, createForegroundNotification())
+             }
+         }
++        // Make sure the countdown to stopping is running (or cancelled) after a (re)start
++        mainHandler.post { updateIdleTimer() }
+         if (intent != null && intent.getBooleanExtra("refresh", false)) {
+             onNetworkChange(null)
+         }
+diff --git a/src/main/java/org/kde/kdeconnect/Device.kt b/src/main/java/org/kde/kdeconnect/Device.kt
+index c895078..b304acf 100644
+--- a/src/main/java/org/kde/kdeconnect/Device.kt
++++ b/src/main/java/org/kde/kdeconnect/Device.kt
+@@ -21,6 +21,7 @@ import androidx.annotation.WorkerThread
+ import androidx.core.app.NotificationCompat
+ import androidx.core.content.edit
+ import androidx.core.content.getSystemService
++import androidx.preference.PreferenceManager
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+@@ -41,6 +42,7 @@ import org.kde.kdeconnect.helpers.TrustedDevices
+ import org.kde.kdeconnect.plugins.Plugin
+ import org.kde.kdeconnect.plugins.Plugin.Companion.getPluginKey
+ import org.kde.kdeconnect.plugins.PluginFactory
++import org.kde.kdeconnect.plugins.audiostream.AudioSettings
+ import org.kde.kdeconnect.ui.MainActivity
+ import org.kde.kdeconnect_tp.R
+ import java.io.IOException
+@@ -666,6 +668,11 @@ class Device : PacketReceiver {
+ 
+     fun isPluginEnabled(pluginKey: String): Boolean {
+         val enabledByDefault = PluginFactory.getPluginInfo(pluginKey).isEnabledByDefault
++        // Audio stream and Phone microphone are switched on and off for all devices at once, in
++        // the advanced audio settings
++        AudioSettings.enabledKeyOf(pluginKey)?.let { key ->
++            return PreferenceManager.getDefaultSharedPreferences(context).getBoolean(key, enabledByDefault)
++        }
+         return TrustedDevices.getDeviceSettings(context, deviceId).getBoolean(pluginKey, enabledByDefault)
+     }
+ 
+diff --git a/src/main/java/org/kde/kdeconnect/backends/lan/LanLink.kt b/src/main/java/org/kde/kdeconnect/backends/lan/LanLink.kt
+index 1de5db7..ef258c8 100644
+--- a/src/main/java/org/kde/kdeconnect/backends/lan/LanLink.kt
++++ b/src/main/java/org/kde/kdeconnect/backends/lan/LanLink.kt
+@@ -182,6 +182,8 @@ class LanLink(
+             server.soTimeout = 10 * 1000
+ 
+             payloadSocket = server.accept()
++            // No Nagle delay: streamed audio is written in small chunks
++            runCatching { payloadSocket.tcpNoDelay = true }
+             LanLinkProvider.enableKeepAlive(payloadSocket)
+ 
+             // Convert to SSL if needed
+@@ -237,6 +239,8 @@ class LanLink(
+                 val tcpPort = np.payloadTransferInfo.getValue("port").jsonPrimitive.int
+                 val deviceAddress = socket.remoteSocketAddress as InetSocketAddress
+                 payloadSocket.connect(InetSocketAddress(deviceAddress.address, tcpPort), 10 * 1000)
++                // No Nagle delay: streamed audio is written in small chunks
++                runCatching { payloadSocket.tcpNoDelay = true }
+                 LanLinkProvider.enableKeepAlive(payloadSocket)
+                 payloadSocket = convertToSslSocket(context, payloadSocket, deviceId,
+                     isDeviceTrusted = true,
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/Plugin.kt b/src/main/java/org/kde/kdeconnect/plugins/Plugin.kt
+index 1a98612..323e85a 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/Plugin.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/Plugin.kt
+@@ -51,7 +51,16 @@ abstract class Plugin {
+         }
+     }
+ 
+-    data class PluginUiButton(val name: String, @get:DrawableRes val iconRes: Int, val onClick: (parentActivity: Activity) -> Unit)
++    /**
++     * @param checked null for a normal button. Otherwise the button is shown with an on/off switch
++     * that displays this state.
++     */
++    data class PluginUiButton(
++        val name: String,
++        @get:DrawableRes val iconRes: Int,
++        val checked: Boolean? = null,
++        val onClick: (parentActivity: Activity) -> Unit,
++    )
+     data class PluginUiMenuEntry(val name: String, val onClick: (parentActivity: Activity) -> Unit)
+ 
+     /**
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/audiostream/AudioSettings.kt b/src/main/java/org/kde/kdeconnect/plugins/audiostream/AudioSettings.kt
+new file mode 100644
+index 0000000..454d044
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/plugins/audiostream/AudioSettings.kt
+@@ -0,0 +1,77 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.plugins.audiostream
++
++import android.content.SharedPreferences
++import org.kde.kdeconnect.plugins.Plugin
++import org.kde.kdeconnect.plugins.micstream.MicStreamPlugin
++
++/**
++ * The "Advanced audio settings". They are app wide (the default SharedPreferences). The buffer
++ * settings are read again by a running speaker stream every moment, so a change applies without
++ * restarting the audio. The codecs ([KEY_SPEAKER_CODEC], [KEY_MIC_CODEC]) are used when a stream
++ * starts.
++ *
++ *  - [KEY_BUFFER_MS]: how much audio is kept queued before playing, the cushion against a
++ *    jittery network. A bigger buffer survives a worse network but adds delay.
++ *  - [KEY_ADAPTIVE]: start with a small buffer ([ADAPTIVE_START_MS]) and only make it bigger, one
++ *    step at a time, when playback ran out of audio. The selected buffer is then the largest it
++ *    may become.
++ *  - [KEY_DELAY_REDUCE]: when audio piles up, play it faster ([CATCHUP_SPEED]) until the delay is
++ *    back to the buffer, instead of dropping the old audio.
++ */
++object AudioSettings {
++    /** On/off of the Audio stream and Phone microphone plugins, the same for all devices. */
++    const val KEY_SPEAKER_ENABLED = "audio_stream_enabled"
++    const val KEY_MIC_ENABLED = "mic_stream_enabled"
++
++    const val KEY_BUFFER_MS = "audio_buffer_ms"
++    const val KEY_ADAPTIVE = "audio_adaptive_buffer"
++    const val KEY_DELAY_REDUCE = "audio_delay_reduce"
++
++    /** "pcm" or "opus", see [StreamCodec]. The same for all devices, kept equal on the computer by [CodecSync]. */
++    const val KEY_SPEAKER_CODEC = "audio_speaker_codec"
++    const val KEY_MIC_CODEC = "audio_mic_codec"
++
++    const val DEFAULT_BUFFER_MS = 100
++    const val DEFAULT_ADAPTIVE = false
++    const val DEFAULT_DELAY_REDUCE = true
++
++    /** The buffer sizes that can be chosen, also the steps the adaptive buffer goes through. */
++    val BUFFER_STEPS_MS = intArrayOf(50, 100, 200, 300, 400, 500)
++
++    /** Where the adaptive buffer starts (or the selected size, if that is smaller). */
++    const val ADAPTIVE_START_MS = 100
++
++    /** Playback speed while catching up with audio that piled up. */
++    const val CATCHUP_SPEED = 1.5f
++
++    /**
++     * The key of the on/off switch of these two plugins in the advanced audio settings, null for
++     * every other plugin. Their switch is not in the plugin list of each device.
++     */
++    fun enabledKeyOf(pluginKey: String): String? = when (pluginKey) {
++        Plugin.getPluginKey(AudioStreamPlugin::class.java) -> KEY_SPEAKER_ENABLED
++        Plugin.getPluginKey(MicStreamPlugin::class.java) -> KEY_MIC_ENABLED
++        else -> null
++    }
++
++    fun bufferMs(prefs: SharedPreferences): Int {
++        val value = prefs.getString(KEY_BUFFER_MS, null)?.toIntOrNull()
++        return if (value != null && value in BUFFER_STEPS_MS) value else DEFAULT_BUFFER_MS
++    }
++
++    fun isAdaptive(prefs: SharedPreferences): Boolean = prefs.getBoolean(KEY_ADAPTIVE, DEFAULT_ADAPTIVE)
++
++    fun isDelayReduce(prefs: SharedPreferences): Boolean = prefs.getBoolean(KEY_DELAY_REDUCE, DEFAULT_DELAY_REDUCE)
++
++    /** The buffer an adaptive stream starts with, when [maxMs] is the selected size. */
++    fun adaptiveStartMs(maxMs: Int): Int = minOf(ADAPTIVE_START_MS, maxMs)
++
++    /** The next bigger step after [currentMs], not above [maxMs]. [currentMs] if there is none. */
++    fun nextStepMs(currentMs: Int, maxMs: Int): Int =
++        BUFFER_STEPS_MS.firstOrNull { it > currentMs && it <= maxMs } ?: currentMs
++}
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/audiostream/AudioStreamPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/audiostream/AudioStreamPlugin.kt
+new file mode 100644
+index 0000000..d659792
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/plugins/audiostream/AudioStreamPlugin.kt
+@@ -0,0 +1,897 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.plugins.audiostream
++
++import android.content.Context
++import android.media.AudioAttributes
++import android.media.AudioFocusRequest
++import android.media.AudioFormat
++import android.media.AudioManager
++import android.media.AudioTrack
++import android.media.PlaybackParams
++import android.net.wifi.WifiManager
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.os.PowerManager
++import android.os.Process
++import android.os.SystemClock
++import android.util.Log
++import androidx.core.content.getSystemService
++import androidx.preference.PreferenceManager
++import java.io.DataInputStream
++import java.io.EOFException
++import java.io.IOException
++import java.util.concurrent.LinkedBlockingDeque
++import java.util.concurrent.TimeUnit
++import org.kde.kdeconnect.NetworkPacket
++import org.kde.kdeconnect.plugins.Plugin
++import org.kde.kdeconnect.plugins.PluginFactory.LoadablePlugin
++import org.kde.kdeconnect_tp.R
++
++/**
++ * Plays audio streamed from the computer on this device's speaker.
++ *
++ * The computer sends a `kdeconnect.audiostream` packet whose payload is an endless
++ * stream, either raw PCM (signed 16 bit little endian) or Opus. Fields in the body:
++ *  - `sampleRate` (Int, default 48000, always 48000 for Opus)
++ *  - `channels`   (Int, 1 or 2, default 2)
++ *  - `encoding`   (String, "pcm_s16le" or "opus")
++ *
++ * Opus is sent as RTP packets with a 16 bit length in front of each (RFC 4571), see [Opus]. It
++ * is decoded with the platform's MediaCodec. Which one the computer sends is its codec setting,
++ * which is kept equal to this device's speaker codec setting (advanced audio settings) by [CodecSync]
++ * (`kdeconnect.audiostream.codec`).
++ *
++ * A packet with `stop = true` and no payload stops playback. If the device needs to stop
++ * the stream (e.g. audio focus was taken by a phone call) it sends
++ * `kdeconnect.audiostream.request` with `stop = true` to the computer.
++ *
++ * Nothing plays by default. The device page has an on/off switch: turning it on sends
++ * `kdeconnect.audiostream.request` with `start = true`, which makes the computer start streaming;
++ * turning it off stops playback and asks the computer to stop. The switch always shows the real
++ * state, so it also turns on when the computer starts a stream by itself. It is off again whenever
++ * the stream ends or the device disconnects.
++ *
++ * To keep the delay low the payload socket is read on its own thread. The audio waiting to be
++ * played is the buffer, whose size, adaptive growth and catch-up speed come from the advanced audio
++ * settings, see [AudioSettings].
++ */
++@LoadablePlugin
++class AudioStreamPlugin : Plugin() {
++
++    private val sessionLock = Any()
++    private var session: PlaybackSession? = null
++
++    private val codecSync = CodecSync(this, PACKET_TYPE_AUDIOSTREAM_CODEC, AudioSettings.KEY_SPEAKER_CODEC)
++
++    // Between turning the switch on and the computer's stream arriving
++    private val mainHandler = Handler(Looper.getMainLooper())
++    @Volatile
++    private var startRequested = false
++    private val startTimeout = Runnable {
++        if (startRequested) {
++            Log.i(TAG, "The computer did not start streaming")
++            startRequested = false
++            notifyUiChanged()
++        }
++    }
++
++    /** True while playing, or while waiting for the computer to start streaming. */
++    val isOn: Boolean
++        get() = startRequested || synchronized(sessionLock) { session != null }
++
++    override val displayName: String
++        get() = context.resources.getString(R.string.pref_plugin_audiostream)
++
++    override val description: String
++        get() = context.resources.getString(R.string.pref_plugin_audiostream_desc)
++
++    override val supportedPacketTypes: Array<String> =
++        arrayOf(PACKET_TYPE_AUDIOSTREAM, PACKET_TYPE_AUDIOSTREAM_CODEC)
++    override val outgoingPacketTypes: Array<String> =
++        arrayOf(PACKET_TYPE_AUDIOSTREAM_REQUEST, PACKET_TYPE_AUDIOSTREAM_CODEC)
++
++    override fun onCreate() {
++        codecSync.start(context)
++    }
++
++    override fun getUiButtons(): List<PluginUiButton> = listOf(
++        PluginUiButton(
++            context.getString(R.string.audiostream_button),
++            R.drawable.ic_volume,
++            checked = isOn
++        ) { _ ->
++            setOn(!isOn)
++        }
++    )
++
++    /**
++     * The on/off switch. On asks the computer to start streaming, off stops playback and tells
++     * the computer to stop. Can be called from any thread.
++     */
++    fun setOn(on: Boolean) {
++        if (on) {
++            if (isOn) return
++            startRequested = true
++            mainHandler.removeCallbacks(startTimeout)
++            mainHandler.postDelayed(startTimeout, START_TIMEOUT_MS)
++            sendRequest { np -> np["start"] = true }
++        } else {
++            startRequested = false
++            mainHandler.removeCallbacks(startTimeout)
++            stopPlayback()
++            // Also covers a start request the computer hasn't answered yet
++            sendRequest { np -> np["stop"] = true }
++        }
++        notifyUiChanged()
++    }
++
++    override fun onPacketReceived(np: NetworkPacket): Boolean {
++        if (np.type == PACKET_TYPE_AUDIOSTREAM_CODEC) {
++            codecSync.onPacket(np)
++            return true
++        }
++
++        if (np.getBoolean("stop", false)) {
++            np.payload?.close()
++            stopPlayback()
++            notifyUiChanged()
++            return true
++        }
++
++        val payload = np.payload
++        val inputStream = payload?.inputStream
++        if (payload == null || inputStream == null) {
++            Log.w(TAG, "Received an audio stream packet without a payload")
++            return false
++        }
++
++        val sampleRate = np.getInt("sampleRate", DEFAULT_SAMPLE_RATE)
++        val channels = np.getInt("channels", DEFAULT_CHANNELS)
++        val encoding = np.getString("encoding", ENCODING_PCM_S16LE)
++
++        val opus = encoding == StreamCodec.ENCODING_OPUS
++        val encodingOk = encoding == ENCODING_PCM_S16LE || (opus && sampleRate == Opus.SAMPLE_RATE)
++
++        if (!encodingOk ||
++            sampleRate !in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE ||
++            channels !in 1..2
++        ) {
++            Log.w(TAG, "Unsupported stream: encoding=$encoding rate=$sampleRate channels=$channels")
++            payload.close()
++            return false
++        }
++
++        // A new stream replaces whatever was playing
++        stopPlayback()
++        startRequested = false
++        mainHandler.removeCallbacks(startTimeout)
++
++        val newSession = PlaybackSession(
++            context.applicationContext,
++            payload,
++            inputStream,
++            sampleRate,
++            channels,
++            opus,
++            onFinished = ::onSessionFinished,
++            onStopRequested = ::requestStopOnRemote,
++        )
++        synchronized(sessionLock) { session = newSession }
++        newSession.start()
++        notifyUiChanged()
++        return true
++    }
++
++    override fun onDestroy() {
++        codecSync.stop()
++        startRequested = false
++        mainHandler.removeCallbacks(startTimeout)
++        stopPlayback()
++    }
++
++    private fun stopPlayback() {
++        val old = synchronized(sessionLock) {
++            val current = session
++            session = null
++            current
++        }
++        old?.stopPlayback()
++    }
++
++    private fun onSessionFinished(finished: PlaybackSession) {
++        val wasCurrent = synchronized(sessionLock) {
++            if (session === finished) {
++                session = null
++                true
++            } else {
++                false
++            }
++        }
++        if (wasCurrent) notifyUiChanged()
++    }
++
++    private fun requestStopOnRemote() = sendRequest { np -> np["stop"] = true }
++
++    private fun sendRequest(fill: (NetworkPacket) -> Unit) {
++        if (!isDeviceInitialized) return
++        val np = NetworkPacket(PACKET_TYPE_AUDIOSTREAM_REQUEST)
++        fill(np)
++        device.sendPacket(np)
++    }
++
++    /** Redraws the device page so the switch shows the current state. */
++    private fun notifyUiChanged() {
++        if (isDeviceInitialized) device.onPluginsChanged()
++    }
++
++    /**
++     * One streaming session. Reads PCM from the payload socket on its own thread and writes it
++     * to an AudioTrack. Everything is released when the stream ends, fails or is stopped.
++     */
++    private class PlaybackSession(
++        private val context: Context,
++        private val payload: NetworkPacket.Payload,
++        private val inputStream: java.io.InputStream,
++        private val sampleRate: Int,
++        private val channels: Int,
++        private val opus: Boolean,
++        private val onFinished: (PlaybackSession) -> Unit,
++        private val onStopRequested: () -> Unit,
++    ) : Thread("AudioStreamPlayback") {
++
++        @Volatile
++        private var stopped = false
++
++        // Set while a transient audio focus loss (e.g. a notification sound) is in effect.
++        // Incoming audio is dropped meanwhile so playback resumes live and not delayed.
++        @Volatile
++        private var focusPaused = false
++
++        // Set after a permanent focus loss. Phone apps sometimes take the focus that way for a
++        // call. Playback then waits: if a call (ringing or active) shows up, it resumes by itself
++        // once the call is over; if none shows up within FOCUS_LOSS_GRACE_MS it was something
++        // else (eg. a music player) and the stream is stopped as before.
++        @Volatile
++        private var focusLost = false
++
++        @Volatile
++        private var focusLostAt = 0L
++
++        @Volatile
++        private var sawCall = false
++
++        private var lastFocusCheck = 0L
++
++        // Audio waiting to be played, filled by the reader thread
++        private val queue = LinkedBlockingDeque<ByteArray>()
++
++        @Volatile
++        private var readerFailure: Exception? = null
++
++        @Volatile
++        private var readerDone = false
++
++        // Only used for the log message about dropped audio (reader thread)
++        private var droppedChunks = 0
++        private var lastDropLog = 0L
++
++        // The advanced audio settings, read again every SETTINGS_REFRESH_MS on the player thread
++        private val prefs = PreferenceManager.getDefaultSharedPreferences(context)
++        private var settingsLoaded = false
++        private var lastSettingsRead = 0L
++        private var adaptive = false
++        private var maxBufferMs = AudioSettings.DEFAULT_BUFFER_MS
++
++        // The buffer: how much audio is kept queued. The adaptive buffer changes it. The reader
++        // thread looks at these three as well
++        @Volatile
++        private var targetMs = AudioSettings.DEFAULT_BUFFER_MS
++
++        @Volatile
++        private var delayReduce = AudioSettings.DEFAULT_DELAY_REDUCE
++
++        @Volatile
++        private var speedSupported = true
++
++        // Player thread only
++        private var buffering = true // waiting for the queue to fill up
++        private var bufferingSince = 0L
++        private var trackStarted = false
++        private var catchingUp = false
++        private var trackMs = 0 // length of the AudioTrack's own buffer
++        private var lastUnderruns = 0
++        private var underrunGraceUntil = 0L
++        private var lastBump = 0L
++
++        // How much audio the AudioTrack holds that is not played yet: the frames given to it minus
++        // the frames its playback head has passed, counted from the last resync
++        private var frameBytes = 4
++        private var writtenFrames = 0L
++        private var writtenBase = 0L
++        private var headBase = 0L
++
++        // Set (any thread) after the AudioTrack was flushed: it is empty now
++        @Volatile
++        private var resyncRequested = false
++
++        // Reduce delay: the lowest amount of audio that was ready during the current window
++        private var windowStart = 0L
++        private var windowMinMs = Int.MAX_VALUE
++
++        @Volatile
++        private var track: AudioTrack? = null
++
++        // Only for Opus streams, created and released on the player thread
++        private var decoder: OpusDecoder? = null
++
++        private var audioManager: AudioManager? = null
++        private var focusRequest: AudioFocusRequest? = null
++        private var wifiLock: WifiManager.WifiLock? = null
++        private var wakeLock: PowerManager.WakeLock? = null
++
++        private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
++            // A session that was replaced or stopped can still get a late focus loss when
++            // the new session takes the focus. Ignore it, or it would stop the new stream.
++            if (stopped) return@OnAudioFocusChangeListener
++
++            when (change) {
++                AudioManager.AUDIOFOCUS_LOSS -> {
++                    Log.i(TAG, "Lost audio focus, waiting to see if it is a call")
++                    focusLostAt = SystemClock.elapsedRealtime()
++                    sawCall = false
++                    focusLost = true
++                    focusPaused = true
++                    runCatching {
++                        track?.pause()
++                        track?.flush()
++                    }
++                    resyncRequested = true
++                }
++                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
++                    focusPaused = true
++                    runCatching {
++                        track?.pause()
++                        track?.flush()
++                    }
++                    resyncRequested = true
++                }
++                AudioManager.AUDIOFOCUS_GAIN -> {
++                    focusLost = false
++                    focusPaused = false
++                    runCatching { track?.play() }
++                }
++            }
++        }
++
++        /** Can be called from any thread, more than once. */
++        fun stopPlayback() {
++            if (stopped) return
++            stopped = true
++            // Closing a payload socket can block, don't do it on the caller's thread
++            Thread({ payload.close() }, "AudioStreamClose").start()
++        }
++
++        override fun run() {
++            // The sound must not stall because the CPU was busy (or slow, with the screen off)
++            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
++            try {
++                playLoop()
++            } catch (e: IOException) {
++                if (!stopped) Log.i(TAG, "Audio stream ended: ${e.message}")
++            } catch (e: Exception) {
++                Log.e(TAG, "Audio stream failed", e)
++            } finally {
++                release()
++                onFinished(this)
++            }
++        }
++
++        private fun playLoop() {
++            val channelMask = if (channels == 1) {
++                AudioFormat.CHANNEL_OUT_MONO
++            } else {
++                AudioFormat.CHANNEL_OUT_STEREO
++            }
++            val bytesPerFrame = channels * BYTES_PER_SAMPLE
++            frameBytes = bytesPerFrame
++
++            loadSettings(SystemClock.elapsedRealtime())
++
++            // The cushion against a jittery network is the queue, so the track itself only gets a
++            // small buffer: TRACK_BUFFER_MS, or the platform minimum if that is larger
++            val minBuffer = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
++            val wanted = bytesPerFrame * (sampleRate * TRACK_BUFFER_MS / 1000)
++            val bufferSize = if (minBuffer > 0) maxOf(minBuffer, wanted) else wanted
++            trackMs = bufferSize / bytesPerFrame * 1000 / sampleRate
++
++            val trackBuilder = AudioTrack.Builder()
++                .setAudioAttributes(
++                    AudioAttributes.Builder()
++                        .setUsage(AudioAttributes.USAGE_MEDIA)
++                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
++                        .build()
++                )
++                .setAudioFormat(
++                    AudioFormat.Builder()
++                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
++                        .setSampleRate(sampleRate)
++                        .setChannelMask(channelMask)
++                        .build()
++                )
++                .setBufferSizeInBytes(bufferSize)
++                .setTransferMode(AudioTrack.MODE_STREAM)
++            // Always the low latency path. If the platform refuses a speed change on it, setCatchUp falls back to dropping
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
++            }
++            val audioTrack = trackBuilder.build()
++            track = audioTrack
++
++            acquireLocks()
++            requestAudioFocus()
++
++            // 20 ms chunks, always whole frames
++            val chunkSize = bytesPerFrame * (sampleRate / 50)
++
++            // The socket is read on its own thread so it is always drained, even while the
++            // AudioTrack write below blocks. All waiting audio is then in `queue`, which is the
++            // buffer: the player starts when it holds `targetMs`, plays it down at the speed the
++            // sender fills it, speeds up if too much piles up and waits for it to fill again
++            // when it ran empty.
++            val reader = Thread(
++                {
++                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
++                    readLoop(chunkSize)
++                },
++                "AudioStreamRead"
++            )
++            reader.isDaemon = true
++
++            val opusDecoder = if (opus) OpusDecoder(channels) else null
++            decoder = opusDecoder
++
++            Log.i(
++                TAG,
++                "Playing ${if (opus) "Opus" else "PCM"} stream: $sampleRate Hz, $channels ch, " +
++                    "buffer $targetMs ms (adaptive $adaptive, up to $maxBufferMs ms), " +
++                    "reduce delay $delayReduce, track buffer $bufferSize bytes"
++            )
++            reader.start()
++
++            while (!stopped) {
++                val now = SystemClock.elapsedRealtime()
++                loadSettings(now)
++                if (focusLost) checkPermanentFocusLoss()
++                if (readerDone && queue.isEmpty()) break
++
++                if (resyncRequested) {
++                    resyncRequested = false
++                    resyncTrackPosition(audioTrack)
++                }
++
++                if (focusPaused) {
++                    // The reader drops all audio meanwhile. When playing resumes, fill the queue again
++                    queue.poll(PLAYER_POLL_MS, TimeUnit.MILLISECONDS)
++                    buffering = true
++                    bufferingSince = now
++                    continue
++                }
++
++                if (buffering) {
++                    if (bufferingSince == 0L) bufferingSince = now
++                    val ready = queue.size * CHUNK_MS >= targetMs
++                    if (!ready && !readerDone && now - bufferingSince < PREBUFFER_TIMEOUT_MS) {
++                        SystemClock.sleep(BUFFER_WAIT_MS)
++                        continue
++                    }
++                    buffering = false
++                    bufferingSince = 0L
++                    if (!trackStarted) {
++                        audioTrack.play()
++                        trackStarted = true
++                    }
++                    // The speaker may report a short underrun while it (re)starts, not a real one
++                    lastUnderruns = underrunCount(audioTrack)
++                    underrunGraceUntil = now + UNDERRUN_GRACE_MS
++                    resyncTrackPosition(audioTrack)
++                    windowStart = now
++                    windowMinMs = Int.MAX_VALUE
++                }
++
++                // Reduce delay: speed up while too much audio is waiting, normal speed again after
++                controlCatchUp(audioTrack, now)
++
++                val underruns = underrunCount(audioTrack)
++                if (now < underrunGraceUntil) {
++                    lastUnderruns = underruns
++                } else if (underruns > lastUnderruns) {
++                    onUnderrun(audioTrack, now, "the speaker ran out of audio")
++                    continue
++                }
++
++                val chunk = queue.poll(PLAYER_POLL_MS, TimeUnit.MILLISECONDS)
++                if (chunk == null) {
++                    onUnderrun(audioTrack, now, "no audio arrived for $PLAYER_POLL_MS ms")
++                    continue
++                }
++                if (focusPaused) continue
++                if (opusDecoder != null) {
++                    opusDecoder.decode(chunk) { pcm, size -> writePcm(audioTrack, pcm, size) }
++                } else {
++                    writePcm(audioTrack, chunk, chunk.size)
++                }
++            }
++
++            if (!stopped) {
++                when (val failure = readerFailure) {
++                    null -> {}
++                    is EOFException -> Log.i(TAG, "Audio stream closed by the sender")
++                    else -> throw failure
++                }
++            }
++        }
++
++        /** Reads the advanced audio settings, at most every [SETTINGS_REFRESH_MS]. Player thread. */
++        private fun loadSettings(now: Long) {
++            if (settingsLoaded && now - lastSettingsRead < SETTINGS_REFRESH_MS) return
++            lastSettingsRead = now
++
++            val selected = AudioSettings.bufferMs(prefs)
++            val adaptiveOn = AudioSettings.isAdaptive(prefs)
++            delayReduce = AudioSettings.isDelayReduce(prefs)
++            maxBufferMs = selected
++
++            val previous = targetMs
++            targetMs = when {
++                // Just switched on: start small, the selected size is only the limit
++                adaptiveOn && (!settingsLoaded || !adaptive) -> AudioSettings.adaptiveStartMs(selected)
++                adaptiveOn -> minOf(targetMs, selected)
++                else -> selected
++            }
++            adaptive = adaptiveOn
++
++            // A bigger buffer needs the queue to fill up first
++            if (settingsLoaded && targetMs > previous) {
++                buffering = true
++                bufferingSince = now
++            }
++            settingsLoaded = true
++        }
++
++        private fun underrunCount(audioTrack: AudioTrack): Int =
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) audioTrack.underrunCount else 0
++
++        /**
++         * Playback ran out of audio. The adaptive buffer takes one step up (not more often than
++         * every [ADAPT_COOLDOWN_MS] and never above the selected size), then the player waits for
++         * the queue to fill up to the buffer again.
++         */
++        private fun onUnderrun(audioTrack: AudioTrack, now: Long, why: String) {
++            if (catchingUp) setCatchUp(audioTrack, false)
++
++            if (adaptive && now - lastBump >= ADAPT_COOLDOWN_MS) {
++                val next = AudioSettings.nextStepMs(targetMs, maxBufferMs)
++                if (next != targetMs) {
++                    lastBump = now
++                    targetMs = next
++                }
++            }
++            Log.i(TAG, "Audio ran out ($why), buffer is $targetMs ms")
++
++            buffering = true
++            bufferingSince = now
++        }
++
++        private fun headFrames(audioTrack: AudioTrack): Long =
++            audioTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
++
++        /** Treats the AudioTrack as empty from now on (it was flushed, or just started). */
++        private fun resyncTrackPosition(audioTrack: AudioTrack) {
++            writtenBase = writtenFrames
++            headBase = headFrames(audioTrack)
++        }
++
++        /** How much audio is inside the AudioTrack and not played yet. */
++        private fun trackBufferedMs(audioTrack: AudioTrack): Int {
++            val frames = (writtenFrames - writtenBase) - (headFrames(audioTrack) - headBase)
++            return (frames * 1000L / sampleRate).toInt().coerceIn(0, trackMs)
++        }
++
++        /** The audio that is ready to be played: waiting in the queue, and in the AudioTrack. */
++        private fun readyMs(audioTrack: AudioTrack): Int = queue.size * CHUNK_MS + trackBufferedMs(audioTrack)
++
++        /**
++         * Reduce delay: when audio piled up, play it faster instead of dropping it, and go back
++         * to normal speed when only the buffer is left.
++         *
++         * Playing starts to speed up only if even the lowest amount of audio that was ready
++         * during a whole [CONTROL_WINDOW_MS] was too much, so a short burst from the network does
++         * not count. Going back to normal speed is checked all the time, because at 1.5x the extra
++         * is worked off quickly and must not be played down into the buffer itself.
++         */
++        private fun controlCatchUp(audioTrack: AudioTrack, now: Long) {
++            if (!delayReduce || !speedSupported) {
++                if (catchingUp) setCatchUp(audioTrack, false)
++                return
++            }
++            val ready = readyMs(audioTrack)
++
++            if (catchingUp) {
++                if (ready - targetMs <= CATCHUP_STOP_MS) {
++                    setCatchUp(audioTrack, false)
++                    windowStart = now
++                    windowMinMs = Int.MAX_VALUE
++                }
++                return
++            }
++
++            if (ready < windowMinMs) windowMinMs = ready
++            if (now - windowStart >= CONTROL_WINDOW_MS) {
++                val excess = windowMinMs - targetMs
++                windowStart = now
++                windowMinMs = Int.MAX_VALUE
++                if (excess >= CATCHUP_START_MS) setCatchUp(audioTrack, true)
++            }
++        }
++
++        private fun setCatchUp(audioTrack: AudioTrack, fast: Boolean) {
++            try {
++                val speed = if (fast) AudioSettings.CATCHUP_SPEED else 1f
++                audioTrack.playbackParams = PlaybackParams().setSpeed(speed).setPitch(1f)
++                catchingUp = fast
++                Log.i(TAG, if (fast) "Audio piled up, playing at ${speed}x" else "Caught up, back to normal speed")
++            } catch (e: Exception) {
++                // Then the oldest audio is dropped when too much piles up, as without reduce delay
++                Log.w(TAG, "Could not change the playback speed", e)
++                speedSupported = false
++                catchingUp = false
++            }
++        }
++
++        private fun writePcm(audioTrack: AudioTrack, data: ByteArray, size: Int) {
++            var offset = 0
++            while (offset < size && !stopped) {
++                val written = audioTrack.write(data, offset, size - offset, AudioTrack.WRITE_BLOCKING)
++                if (written < 0) throw IOException("AudioTrack write failed: $written")
++                offset += written
++                writtenFrames += written / frameBytes
++            }
++        }
++
++        /**
++         * Runs on the reader thread: reads whole chunks from the socket into [queue]. If reduce
++         * delay can't deal with it (it is off or the speed can't be changed) and too much audio is
++         * waiting, the oldest is dropped down to the buffer, so the delay stays bounded. With
++         * reduce delay on, that happens only after [EMERGENCY_EXTRA_MS] of extra delay.
++         */
++        private fun readLoop(chunkSize: Int) {
++            val input = DataInputStream(inputStream)
++            try {
++                while (!stopped) {
++                    // A chunk is 20 ms of audio: PCM, or one Opus packet
++                    val chunk = if (opus) Opus.readPacket(input) else ByteArray(chunkSize).also { input.readFully(it) }
++                    if (chunk.isEmpty()) continue
++                    queue.addLast(chunk)
++
++                    // While audio is paused (focus loss) the player discards everything anyway
++                    if (focusPaused) {
++                        queue.clear()
++                        continue
++                    }
++
++                    val target = targetMs
++                    val limitMs = if (delayReduce && speedSupported) {
++                        target + EMERGENCY_EXTRA_MS
++                    } else {
++                        // Dropping to a lower mark leaves room, so a slow drift does not cause a
++                        // tiny cut every few seconds
++                        target + maxOf(DROP_EXTRA_MS, target)
++                    }
++                    if (queue.size * CHUNK_MS > limitMs) {
++                        var dropped = 0
++                        while (queue.size * CHUNK_MS > target && queue.pollFirst() != null) dropped++
++                        if (dropped > 0) logDropped(dropped)
++                    }
++                }
++            } catch (e: Exception) {
++                readerFailure = e
++            } finally {
++                readerDone = true
++            }
++        }
++
++        private fun logDropped(chunks: Int) {
++            droppedChunks += chunks
++            val now = SystemClock.elapsedRealtime()
++            if (now - lastDropLog >= DROP_LOG_INTERVAL_MS) {
++                Log.i(TAG, "Dropped ${droppedChunks * CHUNK_MS} ms of old audio to stay live")
++                droppedChunks = 0
++                lastDropLog = now
++            }
++        }
++
++        private fun isCallActive(): Boolean {
++            val mode = audioManager?.mode
++            return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE
++        }
++
++        /** Runs on the playback thread after a permanent focus loss, about 4 times a second. */
++        private fun checkPermanentFocusLoss() {
++            val now = SystemClock.elapsedRealtime()
++            if (now - lastFocusCheck < FOCUS_CHECK_INTERVAL_MS) return
++            lastFocusCheck = now
++
++            when {
++                isCallActive() -> sawCall = true
++                sawCall -> {
++                    Log.i(TAG, "The call is over, resuming the stream")
++                    focusLost = false
++                    sawCall = false
++                    requestAudioFocus()
++                    focusPaused = false
++                    runCatching { track?.play() }
++                }
++                now - focusLostAt > FOCUS_LOSS_GRACE_MS -> {
++                    Log.i(TAG, "Focus taken by something other than a call, stopping the stream")
++                    focusLost = false
++                    onStopRequested()
++                    stopPlayback()
++                }
++            }
++        }
++
++        private fun requestAudioFocus() {
++            val am = context.getSystemService<AudioManager>() ?: return
++            audioManager = am
++            val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
++                    .setAudioAttributes(
++                        AudioAttributes.Builder()
++                            .setUsage(AudioAttributes.USAGE_MEDIA)
++                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
++                            .build()
++                    )
++                    .setOnAudioFocusChangeListener(focusListener)
++                    .build()
++                focusRequest = request
++                am.requestAudioFocus(request)
++            } else {
++                @Suppress("DEPRECATION")
++                am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
++            }
++            if (granted != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
++                // Not fatal, the stream still plays, we just can't be told about interruptions
++                Log.w(TAG, "Audio focus was not granted")
++            }
++        }
++
++        private fun acquireLocks() {
++            // Keep Wi-Fi and the CPU awake so playback doesn't stutter with the screen off
++            runCatching {
++                val wifi = context.getSystemService<WifiManager>()
++                if (wifi != null) {
++                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
++                    } else {
++                        @Suppress("DEPRECATION")
++                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
++                    }
++                    wifiLock = wifi.createWifiLock(mode, "KDEConnect:AudioStream").apply {
++                        setReferenceCounted(false)
++                        acquire()
++                    }
++                }
++            }.onFailure { Log.w(TAG, "Could not acquire Wi-Fi lock", it) }
++
++            runCatching {
++                val power = context.getSystemService<PowerManager>()
++                wakeLock = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KDEConnect:AudioStream")?.apply {
++                    setReferenceCounted(false)
++                    acquire(MAX_WAKE_LOCK_MS)
++                }
++            }.onFailure { Log.w(TAG, "Could not acquire wake lock", it) }
++        }
++
++        private fun release() {
++            stopped = true
++            runCatching { payload.close() }
++            queue.clear()
++
++            runCatching { decoder?.release() }
++            decoder = null
++
++            runCatching {
++                track?.pause()
++                track?.flush()
++                track?.release()
++            }
++            track = null
++
++            val am = audioManager
++            if (am != null) {
++                runCatching {
++                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                        focusRequest?.let { am.abandonAudioFocusRequest(it) }
++                    } else {
++                        @Suppress("DEPRECATION")
++                        am.abandonAudioFocus(focusListener)
++                    }
++                }
++            }
++
++            runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
++            runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
++            wifiLock = null
++            wakeLock = null
++        }
++    }
++
++    companion object {
++        private const val TAG = "AudioStreamPlugin"
++
++        private const val PACKET_TYPE_AUDIOSTREAM = "kdeconnect.audiostream"
++        private const val PACKET_TYPE_AUDIOSTREAM_REQUEST = "kdeconnect.audiostream.request"
++        private const val PACKET_TYPE_AUDIOSTREAM_CODEC = "kdeconnect.audiostream.codec"
++
++        private const val ENCODING_PCM_S16LE = "pcm_s16le"
++        private const val BYTES_PER_SAMPLE = 2
++
++        // Length of one chunk read from the socket (sampleRate / 50 frames)
++        private const val CHUNK_MS = 20
++
++        // The AudioTrack's own buffer, at least. The rest of the buffer is the queue
++        private const val TRACK_BUFFER_MS = 40
++
++        // While the queue fills up to the buffer: how often to look, and the longest to wait
++        private const val BUFFER_WAIT_MS = 10L
++        private const val PREBUFFER_TIMEOUT_MS = 1500L
++
++        // Underruns reported this long after (re)starting playback are not counted
++        private const val UNDERRUN_GRACE_MS = 300L
++
++        // How often a running stream reads the advanced audio settings again
++        private const val SETTINGS_REFRESH_MS = 500L
++
++        // Reduce delay: speed up when even the lowest amount of audio ready during one window was
++        // this much more than the buffer, back to normal speed when only this much more is left
++        private const val CONTROL_WINDOW_MS = 300L
++        private const val CATCHUP_START_MS = 60
++        private const val CATCHUP_STOP_MS = 20
++
++        // Reduce delay on, but the delay grew this far beyond the buffer anyway: drop old audio
++        private const val EMERGENCY_EXTRA_MS = 1000
++
++        // Without reduce delay: old audio is dropped when this much more than the buffer is
++        // queued (or as much as the buffer, if that is more)
++        private const val DROP_EXTRA_MS = 100
++
++        // The adaptive buffer takes at most one step up per this time
++        private const val ADAPT_COOLDOWN_MS = 2000L
++
++        // How long the player waits for data before checking for stop, focus loss and so on
++        private const val PLAYER_POLL_MS = 100L
++
++        // At most one log line about dropped audio per this interval
++        private const val DROP_LOG_INTERVAL_MS = 5000L
++
++        // How long a permanent focus loss may last without a call before the stream is stopped
++        private const val FOCUS_LOSS_GRACE_MS = 2000L
++        private const val FOCUS_CHECK_INTERVAL_MS = 250L
++
++        private const val DEFAULT_SAMPLE_RATE = 48000
++        private const val DEFAULT_CHANNELS = 2
++        private const val MIN_SAMPLE_RATE = 8000
++        private const val MAX_SAMPLE_RATE = 96000
++
++        // Safety net so a crashed session can never hold the CPU awake forever
++        private const val MAX_WAKE_LOCK_MS = 6L * 60 * 60 * 1000
++
++        // How long the switch stays on while waiting for the computer to start streaming
++        private const val START_TIMEOUT_MS = 15_000L
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/audiostream/OpusCodec.kt b/src/main/java/org/kde/kdeconnect/plugins/audiostream/OpusCodec.kt
+new file mode 100644
+index 0000000..e2be815
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/plugins/audiostream/OpusCodec.kt
+@@ -0,0 +1,352 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.plugins.audiostream
++
++import android.content.Context
++import android.content.SharedPreferences
++import android.media.MediaCodec
++import android.media.MediaCodecList
++import android.media.MediaFormat
++import android.os.Build
++import android.util.Log
++import androidx.preference.PreferenceManager
++import java.io.DataInputStream
++import java.io.IOException
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import org.kde.kdeconnect.NetworkPacket
++import org.kde.kdeconnect.plugins.Plugin
++
++/**
++ * The codec of an audio stream. Every stream (computer speaker, phone microphone) has its own
++ * setting, kept in sync with the computer by [CodecSync].
++ */
++internal object StreamCodec {
++    const val PCM = "pcm"
++    const val OPUS = "opus"
++
++    /** Key of the setting when it was still a plugin setting of each device (taken over once). */
++    const val LEGACY_PREF_KEY = "codec"
++
++    /** Values of the `encoding` field of a stream packet. */
++    const val ENCODING_PCM_S16LE = "pcm_s16le"
++    const val ENCODING_OPUS = "opus"
++
++    fun normalize(value: String?): String = if (value == OPUS) OPUS else PCM
++}
++
++/**
++ * Opus streams use no container, only the framing of RFC 4571: every 20 ms Opus packet is sent
++ * as an RTP packet (payload type 96, 48000 Hz clock) preceded by its length as a 16 bit big
++ * endian number. Opus always runs at 48000 Hz here.
++ */
++internal object Opus {
++    const val SAMPLE_RATE = 48000
++    const val FRAME_MS = 20
++
++    /** Samples per channel in one [FRAME_MS] frame. */
++    const val FRAME_SAMPLES = SAMPLE_RATE / 1000 * FRAME_MS
++
++    private const val TAG = "Opus"
++    private const val RTP_HEADER_SIZE = 12
++    private const val RTP_PAYLOAD_TYPE = 96
++
++    /** Whether this device can encode Opus. MediaCodec has an Opus encoder since Android 10. */
++    fun canEncode(): Boolean {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
++        return runCatching {
++            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
++                info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_AUDIO_OPUS, true) }
++            }
++        }.getOrDefault(false)
++    }
++
++    /**
++     * Reads one frame and returns the Opus packet inside it. An empty array means a frame
++     * without audio, which is skipped.
++     */
++    fun readPacket(input: DataInputStream): ByteArray {
++        val length = input.readUnsignedShort()
++        if (length < RTP_HEADER_SIZE) throw IOException("Bad Opus frame length $length")
++        val frame = ByteArray(length)
++        input.readFully(frame)
++
++        val first = frame[0].toInt()
++        if ((first and 0xC0) != 0x80) throw IOException("Not an RTP packet")
++
++        // Skip the CSRC list and a header extension, if there are any
++        var start = RTP_HEADER_SIZE + (first and 0x0F) * 4
++        if ((first and 0x10) != 0) {
++            if (start + 4 > length) throw IOException("Bad RTP header")
++            val words = ((frame[start + 2].toInt() and 0xFF) shl 8) or (frame[start + 3].toInt() and 0xFF)
++            start += 4 + words * 4
++        }
++        var end = length
++        if ((first and 0x20) != 0) end -= frame[length - 1].toInt() and 0xFF // padding
++        if (start >= end) return ByteArray(0)
++        return frame.copyOfRange(start, end)
++    }
++
++    /** Builds the frame for one Opus packet, see [readPacket]. */
++    fun buildFrame(packet: ByteArray, sequence: Int, timestamp: Int, ssrc: Int): ByteArray {
++        val rtpSize = RTP_HEADER_SIZE + packet.size
++        val frame = ByteArray(2 + rtpSize)
++        frame[0] = (rtpSize ushr 8).toByte()
++        frame[1] = rtpSize.toByte()
++        frame[2] = 0x80.toByte() // version 2, no padding, no extension, no CSRC
++        frame[3] = RTP_PAYLOAD_TYPE.toByte()
++        frame[4] = (sequence ushr 8).toByte()
++        frame[5] = sequence.toByte()
++        for (i in 0 until 4) {
++            frame[6 + i] = (timestamp ushr (24 - 8 * i)).toByte()
++            frame[10 + i] = (ssrc ushr (24 - 8 * i)).toByte()
++        }
++        System.arraycopy(packet, 0, frame, 2 + RTP_HEADER_SIZE, packet.size)
++        return frame
++    }
++
++    internal fun logWarn(message: String) = Log.w(TAG, message)
++}
++
++/**
++ * Decodes Opus packets with the platform's MediaCodec (available since Android 5). Not thread
++ * safe: use it from one thread and release it there.
++ */
++internal class OpusDecoder(channels: Int) {
++    private val codec: MediaCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
++    private val info = MediaCodec.BufferInfo()
++    private var presentationUs = 0L
++    private var pcm = ByteArray(Opus.FRAME_SAMPLES * channels * 2)
++
++    init {
++        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, Opus.SAMPLE_RATE, channels)
++        // The decoder needs the Opus identification header, the codec delay and the seek pre-roll
++        val head = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN)
++            .put("OpusHead".toByteArray(Charsets.US_ASCII))
++            .put(1.toByte()) // version
++            .put(channels.toByte())
++            .putShort(PRE_SKIP_SAMPLES.toShort())
++            .putInt(Opus.SAMPLE_RATE)
++            .putShort(0.toShort()) // output gain
++            .put(0.toByte()) // channel mapping family
++        head.flip()
++        format.setByteBuffer("csd-0", head)
++        format.setByteBuffer("csd-1", nanos(PRE_SKIP_SAMPLES * 1_000_000_000L / Opus.SAMPLE_RATE))
++        format.setByteBuffer("csd-2", nanos(SEEK_PRE_ROLL_NS))
++        try {
++            codec.configure(format, null, null, 0)
++            codec.start()
++        } catch (e: Exception) {
++            codec.release()
++            throw e
++        }
++    }
++
++    /**
++     * Decodes one Opus packet and passes the PCM (signed 16 bit little endian) that is ready to
++     * [onPcm]: the array and how many bytes of it are valid. Can be called without any PCM
++     * being ready yet, it then shows up with a later packet.
++     */
++    fun decode(packet: ByteArray, onPcm: (ByteArray, Int) -> Unit) {
++        val inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
++        if (inIndex >= 0) {
++            val input = codec.getInputBuffer(inIndex)
++            if (input != null && packet.size <= input.capacity()) {
++                input.clear()
++                input.put(packet)
++                codec.queueInputBuffer(inIndex, 0, packet.size, presentationUs, 0)
++            } else {
++                codec.queueInputBuffer(inIndex, 0, 0, presentationUs, 0)
++                Opus.logWarn("Dropped an Opus packet of ${packet.size} bytes")
++            }
++            presentationUs += Opus.FRAME_MS * 1000L
++        } else {
++            Opus.logWarn("The Opus decoder is full, dropped a packet")
++        }
++
++        // One packet normally gives one frame of PCM right away, so wait a little for the first
++        var wait = TIMEOUT_US
++        while (true) {
++            val outIndex = codec.dequeueOutputBuffer(info, wait)
++            when {
++                outIndex >= 0 -> {
++                    val output = codec.getOutputBuffer(outIndex)
++                    if (output != null && info.size > 0) {
++                        if (pcm.size < info.size) pcm = ByteArray(info.size)
++                        output.position(info.offset)
++                        output.get(pcm, 0, info.size)
++                        onPcm(pcm, info.size)
++                    }
++                    codec.releaseOutputBuffer(outIndex, false)
++                    wait = 0
++                }
++                outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> return
++                // Format or buffers changed: nothing to do, ask again
++            }
++        }
++    }
++
++    fun release() {
++        runCatching { codec.stop() }
++        runCatching { codec.release() }
++    }
++
++    private fun nanos(value: Long): ByteBuffer =
++        ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).also { it.flip() }
++
++    private companion object {
++        const val TIMEOUT_US = 10_000L
++
++        // What libopus (and so the computer) reports for its encoder delay
++        const val PRE_SKIP_SAMPLES = 312
++        const val SEEK_PRE_ROLL_NS = 80_000_000L
++    }
++}
++
++/**
++ * Encodes PCM into Opus packets with the platform's MediaCodec (Android 10+, see
++ * [Opus.canEncode]). Not thread safe: use it from one thread and release it there.
++ */
++internal class OpusEncoder(private val channels: Int, bitrate: Int) {
++    private val codec: MediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
++    private val info = MediaCodec.BufferInfo()
++    private var presentationUs = 0L
++
++    init {
++        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, Opus.SAMPLE_RATE, channels)
++        format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
++        try {
++            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
++            codec.start()
++        } catch (e: Exception) {
++            codec.release()
++            throw e
++        }
++    }
++
++    /** Feeds PCM (signed 16 bit little endian), best one [Opus.FRAME_MS] frame at a time. */
++    fun feed(pcm: ByteArray, length: Int) {
++        val index = codec.dequeueInputBuffer(TIMEOUT_US)
++        if (index < 0) {
++            Opus.logWarn("The Opus encoder is full, dropped audio")
++            return
++        }
++        val input = codec.getInputBuffer(index) ?: return
++        input.clear()
++        val size = minOf(length, input.remaining())
++        input.put(pcm, 0, size)
++        codec.queueInputBuffer(index, 0, size, presentationUs, 0)
++        presentationUs += size / (2 * channels) * 1_000_000L / Opus.SAMPLE_RATE
++    }
++
++    /** The next encoded packet, or null if none was ready within [waitUs] microseconds. */
++    fun poll(waitUs: Long): ByteArray? {
++        while (true) {
++            val index = codec.dequeueOutputBuffer(info, waitUs)
++            when {
++                index >= 0 -> {
++                    var packet: ByteArray? = null
++                    // The first buffers are the codec's setup data, not audio
++                    if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0) {
++                        val output = codec.getOutputBuffer(index)
++                        if (output != null) {
++                            packet = ByteArray(info.size)
++                            output.position(info.offset)
++                            output.get(packet)
++                        }
++                    }
++                    codec.releaseOutputBuffer(index, false)
++                    if (packet != null) return packet
++                }
++                index == MediaCodec.INFO_TRY_AGAIN_LATER -> return null
++                // Format or buffers changed: nothing to do, ask again
++            }
++        }
++    }
++
++    fun release() {
++        runCatching { codec.stop() }
++        runCatching { codec.release() }
++    }
++
++    private companion object {
++        const val TIMEOUT_US = 10_000L
++    }
++}
++
++/**
++ * Keeps a codec setting equal on this device and on the computer: a change made here (in the
++ * advanced audio settings, [prefKey] of the app's default SharedPreferences) is sent over, a
++ * change made on the computer is stored here (and shows up in the settings screen). The computer
++ * asks for the current value when it connects, so the value on this device wins then. The setting
++ * is the same for all devices, so a change also goes to the computers of the other devices.
++ *
++ * Packet body: `codec` ("pcm" or "opus") sets the value, `request = true` asks for it.
++ */
++internal class CodecSync(
++    private val plugin: Plugin,
++    private val packetType: String,
++    private val prefKey: String,
++) {
++
++    /** The value the computer is known to have, so a value that came from it is not sent back. */
++    @Volatile
++    private var peerCodec: String? = null
++
++    private lateinit var prefs: SharedPreferences
++
++    // Held here because SharedPreferences only keeps its listeners weakly
++    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
++        if (key == prefKey) onChangedHere()
++    }
++
++    /** The codec to use for the stream this device sends or plays. */
++    val codec: String
++        get() = StreamCodec.normalize(prefs.getString(prefKey, StreamCodec.PCM))
++
++    /** Call from the plugin's onCreate, when its context is set. */
++    fun start(context: Context) {
++        peerCodec = null
++        prefs = PreferenceManager.getDefaultSharedPreferences(context)
++
++        // The codec used to be a setting of each device's plugin. Take over the old value, once
++        if (!prefs.contains(prefKey)) {
++            plugin.preferences.getString(StreamCodec.LEGACY_PREF_KEY, null)?.let { old ->
++                prefs.edit().putString(prefKey, StreamCodec.normalize(old)).apply()
++            }
++        }
++        prefs.registerOnSharedPreferenceChangeListener(listener)
++    }
++
++    fun stop() {
++        if (::prefs.isInitialized) prefs.unregisterOnSharedPreferenceChangeListener(listener)
++    }
++
++    fun onPacket(np: NetworkPacket) {
++        if (np.getBoolean("request", false)) {
++            send()
++            return
++        }
++        val remote = np.getStringOrNull("codec") ?: return
++        if (remote != StreamCodec.PCM && remote != StreamCodec.OPUS) return
++        peerCodec = remote
++        if (remote != codec) {
++            prefs.edit().putString(prefKey, remote).apply()
++        }
++    }
++
++    private fun onChangedHere() {
++        if (codec != peerCodec) send()
++    }
++
++    private fun send() {
++        val current = codec
++        peerCodec = current
++        val np = NetworkPacket(packetType)
++        np["codec"] = current
++        plugin.device.sendPacket(np)
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/micstream/MicInputStream.kt b/src/main/java/org/kde/kdeconnect/plugins/micstream/MicInputStream.kt
+new file mode 100644
+index 0000000..9480add
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/plugins/micstream/MicInputStream.kt
+@@ -0,0 +1,365 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.plugins.micstream
++
++import android.annotation.SuppressLint
++import android.content.Context
++import android.media.AudioFormat
++import android.media.AudioManager
++import android.media.AudioRecord
++import android.media.MediaRecorder
++import android.media.audiofx.AcousticEchoCanceler
++import android.media.audiofx.AudioEffect
++import android.os.Build
++import android.os.Process
++import android.os.SystemClock
++import android.util.Log
++import androidx.core.content.getSystemService
++import java.io.IOException
++import java.io.InputStream
++import java.io.InterruptedIOException
++import java.util.concurrent.LinkedBlockingDeque
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
++import kotlin.random.Random
++import org.kde.kdeconnect.plugins.audiostream.Opus
++import org.kde.kdeconnect.plugins.audiostream.OpusEncoder
++import org.kde.kdeconnect.plugins.audiostream.StreamCodec
++
++/**
++ * An endless [InputStream] of audio recorded from the microphone: raw PCM (signed 16 bit little
++ * endian), or Opus when the codec setting says so and the device can encode it (Android 10+).
++ * [encoding] tells which one it is. Opus is sent as length prefixed RTP packets, see [Opus].
++ *
++ * The microphone is recorded on a thread of its own and the audio waits in a short queue, so
++ * recording goes on while the network is slow and the link is held up writing to the computer.
++ * The queue holds at most [MAX_BACKLOG_MS]: when the network is slower for longer, the oldest
++ * audio is dropped. The computer cannot catch up on delay, so old audio would only make the
++ * microphone lag from then on.
++ *
++ * It is used as the payload of a network packet: the link reads from it for as long as the
++ * computer keeps the payload connection open. Closing it (which the link does when the connection
++ * ends or fails) stops and releases the microphone.
++ *
++ * While a phone call rings or is active, or Android silences this app's recording (it does that
++ * during calls), the stream is "paused": it stays open but only zeros are sent, so nothing of the
++ * call can leak to the computer and the stream continues by itself when the call is over.
++ * The computer is not told, it just hears silence meanwhile.
++ *
++ * The recording uses the voice communication source and the platform's acoustic echo canceler,
++ * so audio played on this device's speaker (the computer's audio) is removed from the microphone
++ * signal. If the device has no echo canceler, the microphone is sent unchanged.
++ */
++internal class MicInputStream private constructor(
++    private val record: AudioRecord,
++    val sampleRate: Int,
++    val channels: Int,
++    private val audioManager: AudioManager?,
++    private val echoCanceler: AcousticEchoCanceler?,
++    private val encoder: OpusEncoder?,
++    private val onClosed: (MicInputStream) -> Unit,
++) : InputStream() {
++
++    private val closed = AtomicBoolean(false)
++
++    /** The value of the `encoding` field for this stream. */
++    val encoding: String
++        get() = if (encoder != null) StreamCodec.ENCODING_OPUS else StreamCodec.ENCODING_PCM_S16LE
++
++    // 20 ms of audio, the unit of everything that is recorded and queued
++    private val maxChunk = channels * BYTES_PER_SAMPLE * (sampleRate / 50)
++
++    override fun read(): Int = throw IOException("Single byte reads are not supported")
++
++    // Recorded audio that is waiting to be sent: 20 ms of PCM, or one Opus packet
++    private val queue = LinkedBlockingDeque<ByteArray>()
++
++    @Volatile
++    private var captureFailure: IOException? = null
++
++    private val capture = Thread({ captureLoop() }, "MicCapture")
++
++    // Capture thread only
++    private var paused = false
++    private var lastCheck = 0L
++    private var droppedChunks = 0
++    private var lastDropLog = 0L
++
++    // Reading thread only: the frame being sent, and where the stream is in its numbering
++    private var started = false
++    private var frame = ByteArray(0)
++    private var framePos = 0
++    private var sequence = 0
++    private var timestamp = 0
++    private val ssrc = Random.nextInt()
++
++    /** Starts recording into the queue. Call once, right after [open]. */
++    private fun start() = capture.start()
++
++    override fun read(b: ByteArray, off: Int, len: Int): Int {
++        if (len == 0) return 0
++        if (!started) {
++            // Audio from before the computer connected would only be extra delay
++            started = true
++            while (queue.size > START_KEEP_CHUNKS && queue.pollFirst() != null) { /* dropped */ }
++        }
++        while (framePos >= frame.size) {
++            if (closed.get()) return -1
++            val chunk = try {
++                queue.poll(READ_POLL_MS, TimeUnit.MILLISECONDS)
++            } catch (e: InterruptedException) {
++                Thread.currentThread().interrupt()
++                throw InterruptedIOException()
++            }
++            if (chunk == null) {
++                // Nothing is waiting: has recording failed?
++                captureFailure?.let { throw it }
++                continue
++            }
++            frame = if (encoder != null) {
++                Opus.buildFrame(chunk, sequence, timestamp, ssrc).also {
++                    sequence = (sequence + 1) and 0xFFFF
++                    timestamp += Opus.FRAME_SAMPLES
++                }
++            } else {
++                chunk
++            }
++            framePos = 0
++        }
++        val n = minOf(len, frame.size - framePos)
++        System.arraycopy(frame, framePos, b, off, n)
++        framePos += n
++        return n
++    }
++
++    /** The capture thread: records 20 ms at a time (encodes it) and puts it in the queue. */
++    private fun captureLoop() {
++        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
++        val source = ByteArray(maxChunk)
++        val enc = encoder
++        try {
++            while (!closed.get()) {
++                var filled = 0
++                while (filled < maxChunk) {
++                    val n = record.read(source, filled, maxChunk - filled, AudioRecord.READ_BLOCKING)
++                    if (closed.get()) return
++                    if (n < 0) throw IOException("AudioRecord read failed: $n")
++                    filled += n
++                }
++                updatePaused()
++                if (paused) java.util.Arrays.fill(source, 0, maxChunk, 0.toByte())
++
++                if (enc == null) {
++                    enqueue(source.copyOf(maxChunk))
++                } else {
++                    enc.feed(source, maxChunk)
++                    val first = enc.poll(POLL_WAIT_US) ?: continue
++                    enqueue(first)
++                    while (true) enqueue(enc.poll(0) ?: break)
++                }
++            }
++        } catch (e: IOException) {
++            captureFailure = e
++        } catch (e: Exception) {
++            // The recording and the encoder are released by close(), possibly while this thread uses them
++            if (!closed.get()) captureFailure = IOException("Recording failed", e)
++        }
++    }
++
++    private fun enqueue(chunk: ByteArray) {
++        queue.addLast(chunk)
++        var dropped = 0
++        while (queue.size > MAX_BACKLOG_CHUNKS && queue.pollFirst() != null) dropped++
++        if (dropped > 0) logDropped(dropped)
++    }
++
++    private fun logDropped(chunks: Int) {
++        droppedChunks += chunks
++        val now = SystemClock.elapsedRealtime()
++        if (now - lastDropLog >= DROP_LOG_INTERVAL_MS) {
++            Log.i(TAG, "The network was too slow, dropped ${droppedChunks * CHUNK_MS} ms of old microphone audio")
++            droppedChunks = 0
++            lastDropLog = now
++        }
++    }
++
++    /** Looks at the call state, but not more often than every [CHECK_INTERVAL_MS]. */
++    private fun updatePaused() {
++        val now = SystemClock.elapsedRealtime()
++        if (now - lastCheck < CHECK_INTERVAL_MS) return
++        lastCheck = now
++
++        val shouldPause = isCallActive() || isSilencedBySystem()
++        if (shouldPause != paused) {
++            paused = shouldPause
++            Log.i(TAG, if (paused) "Paused (call or silenced by the system)" else "Resumed")
++        }
++    }
++
++    private fun isCallActive(): Boolean {
++        val mode = audioManager?.mode
++        return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE
++    }
++
++    /** Android 10+ marks a recording as silenced when something with priority (a call) needs the mic. */
++    private fun isSilencedBySystem(): Boolean {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
++        val configs = runCatching { audioManager?.activeRecordingConfigurations }.getOrNull() ?: return false
++        val session = record.audioSessionId
++        return configs.any { it.clientAudioSessionId == session && it.isClientSilenced }
++    }
++
++    override fun close() {
++        if (!closed.compareAndSet(false, true)) return
++        runCatching { record.stop() } // wakes the capture thread, if it waits for audio
++        if (capture.isAlive && Thread.currentThread() !== capture) {
++            runCatching { capture.join(CAPTURE_JOIN_MS) }
++        }
++        runCatching { echoCanceler?.release() }
++        runCatching { encoder?.release() }
++        runCatching { record.release() }
++        queue.clear()
++        onClosed(this)
++    }
++
++    companion object {
++        private const val TAG = "MicInputStream"
++        private const val BYTES_PER_SAMPLE = 2
++        private const val CHECK_INTERVAL_MS = 250L
++
++        // Length of one chunk in the queue
++        private const val CHUNK_MS = 20
++
++        /**
++         * The longest the queue gets. It is what the network may stall without losing audio, and
++         * the most delay the microphone can get from that, as the computer cannot catch up.
++         */
++        private const val MAX_BACKLOG_MS = 200
++        private const val MAX_BACKLOG_CHUNKS = MAX_BACKLOG_MS / CHUNK_MS
++
++        // When the computer starts reading, only this much of what was recorded meanwhile is sent
++        private const val START_KEEP_CHUNKS = 2
++
++        // How long the reading side waits for audio before it looks at the recording again
++        private const val READ_POLL_MS = 100L
++
++        // How long close() waits for the capture thread to stop
++        private const val CAPTURE_JOIN_MS = 300L
++
++        // At most one log line about dropped audio per this interval
++        private const val DROP_LOG_INTERVAL_MS = 5000L
++
++        // How long to wait for the encoder after feeding it 20 ms (a packet is due every 20 ms)
++        private const val POLL_WAIT_US = 20_000L
++
++        // Opus bitrate per channel, plenty for speech
++        private const val OPUS_BITRATE_PER_CHANNEL = 32_000
++
++        /**
++         * Starts recording. If the requested rate isn't supported it falls back to 48000 and then
++         * 44100 Hz (the one rate every device has to support); read the rate that was really
++         * used from [sampleRate].
++         *
++         * With [codec] "opus" the stream is Opus at 48000 Hz if the device can encode it, and PCM
++         * otherwise: [encoding] tells what you got.
++         *
++         * The RECORD_AUDIO permission has to be granted by the caller.
++         */
++        @SuppressLint("MissingPermission")
++        fun open(
++            context: Context,
++            requestedRate: Int,
++            channels: Int,
++            codec: String,
++            onClosed: (MicInputStream) -> Unit,
++        ): MicInputStream {
++            val wantOpus = codec == StreamCodec.OPUS
++            val useOpus = wantOpus && Opus.canEncode()
++            if (wantOpus && !useOpus) Log.w(TAG, "This device cannot encode Opus, sending PCM")
++
++            val audioManager = context.getSystemService<AudioManager>()
++            val channelMask = if (channels == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
++            var lastError: Exception? = null
++
++            val rates = if (useOpus) {
++                listOf(Opus.SAMPLE_RATE, requestedRate, 44100)
++            } else {
++                listOf(requestedRate, 48000, 44100)
++            }
++
++            for (rate in rates.distinct()) {
++                val minBuffer = AudioRecord.getMinBufferSize(rate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
++                if (minBuffer <= 0) continue
++                // ~200 ms, or the platform minimum if that is larger: room for the capture thread
++                // to be late now and then
++                val bufferSize = maxOf(minBuffer, channels * BYTES_PER_SAMPLE * (rate / 5))
++
++                var record: AudioRecord? = null
++                try {
++                    val created = AudioRecord(
++                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
++                        rate,
++                        channelMask,
++                        AudioFormat.ENCODING_PCM_16BIT,
++                        bufferSize
++                    )
++                    record = created
++                    if (created.state != AudioRecord.STATE_INITIALIZED) {
++                        created.release()
++                        continue
++                    }
++                    created.startRecording()
++                    if (created.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
++                        created.release()
++                        continue
++                    }
++                    Log.i(TAG, "Recording at $rate Hz, $channels ch, buffer $bufferSize bytes")
++                    val encoder = if (useOpus && rate == Opus.SAMPLE_RATE) createEncoder(channels) else null
++                    return MicInputStream(
++                        created, rate, channels, audioManager, attachEchoCanceler(created), encoder, onClosed
++                    ).also { it.start() }
++                } catch (e: Exception) {
++                    Log.w(TAG, "Could not record at $rate Hz", e)
++                    lastError = e
++                    runCatching { record?.release() }
++                }
++            }
++            throw IOException("Could not start the microphone", lastError)
++        }
++
++        /** An Opus encoder, or null if it cannot be started (the stream is then PCM). */
++        private fun createEncoder(channels: Int): OpusEncoder? = try {
++            OpusEncoder(channels, OPUS_BITRATE_PER_CHANNEL * channels).also { Log.i(TAG, "Encoding Opus") }
++        } catch (e: Exception) {
++            Log.w(TAG, "Could not start the Opus encoder, sending PCM", e)
++            null
++        }
++
++        /** The echo canceler of this recording, or null if the device has none (or it fails). */
++        private fun attachEchoCanceler(record: AudioRecord): AcousticEchoCanceler? {
++            if (!AcousticEchoCanceler.isAvailable()) {
++                Log.w(TAG, "No echo canceler on this device, the microphone is sent as is")
++                return null
++            }
++            var aec: AcousticEchoCanceler? = null
++            return try {
++                aec = AcousticEchoCanceler.create(record.audioSessionId)
++                if (aec != null && aec.setEnabled(true) == AudioEffect.SUCCESS) {
++                    Log.i(TAG, "Echo cancellation is on")
++                    aec
++                } else {
++                    Log.w(TAG, "Could not enable the echo canceler")
++                    aec?.release()
++                    null
++                }
++            } catch (e: Exception) {
++                Log.w(TAG, "Could not set up the echo canceler", e)
++                runCatching { aec?.release() }
++                null
++            }
++        }
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/micstream/MicStreamPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/micstream/MicStreamPlugin.kt
+new file mode 100644
+index 0000000..6e8ec58
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/plugins/micstream/MicStreamPlugin.kt
+@@ -0,0 +1,205 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.plugins.micstream
++
++import android.Manifest
++import android.app.NotificationManager
++import android.util.Log
++import androidx.core.app.NotificationCompat
++import androidx.core.content.getSystemService
++import org.kde.kdeconnect.NetworkPacket
++import org.kde.kdeconnect.helpers.LifecycleHelper
++import org.kde.kdeconnect.helpers.NotificationHelper
++import org.kde.kdeconnect.plugins.Plugin
++import org.kde.kdeconnect.plugins.PluginFactory.LoadablePlugin
++import org.kde.kdeconnect.plugins.audiostream.AudioSettings
++import org.kde.kdeconnect.plugins.audiostream.CodecSync
++import org.kde.kdeconnect_tp.R
++
++/**
++ * Sends the microphone of this device to the computer, which exposes it as a regular microphone.
++ *
++ * Sends a `kdeconnect.micstream` packet whose payload is an endless stream, either raw PCM
++ * (signed 16 bit little endian) or Opus (Android 10+). Fields in the body: `sampleRate`,
++ * `channels`, `encoding` ("pcm_s16le" or "opus"). Which one is sent is the microphone codec
++ * setting (advanced audio settings), which [CodecSync] keeps equal to the computer's codec setting
++ * (`kdeconnect.micstream.codec`). Opus is always 48000 Hz and sent as length prefixed RTP packets.
++ *
++ * The computer can ask for it with `kdeconnect.micstream.request`: `start = true` (optional
++ * `sampleRate`, `channels`) or `stop = true`.
++ *
++ * Android only lets an app start recording when it is visible or the user just interacted with
++ * one of its notifications, so a request that arrives while the app is in the background is
++ * answered with a notification the user has to tap. The recording itself runs in
++ * [MicStreamService], a foreground service of type "microphone".
++ *
++ * The microphone is never used by default. The device page has an on/off switch that shows whether
++ * it is being shared right now; it turns off again when the stream ends or the device disconnects.
++ */
++@LoadablePlugin
++class MicStreamPlugin : Plugin() {
++
++    private val lock = Any()
++    private var input: MicInputStream? = null
++
++    private val codecSync = CodecSync(this, PACKET_TYPE_MICSTREAM_CODEC, AudioSettings.KEY_MIC_CODEC)
++
++    val isStreaming: Boolean
++        get() = synchronized(lock) { input != null }
++
++    override val displayName: String
++        get() = context.resources.getString(R.string.pref_plugin_micstream)
++
++    override val description: String
++        get() = context.resources.getString(R.string.pref_plugin_micstream_desc)
++
++    override val supportedPacketTypes: Array<String> =
++        arrayOf(PACKET_TYPE_MICSTREAM_REQUEST, PACKET_TYPE_MICSTREAM_CODEC)
++    override val outgoingPacketTypes: Array<String> =
++        arrayOf(PACKET_TYPE_MICSTREAM, PACKET_TYPE_MICSTREAM_CODEC)
++
++    override fun onCreate() {
++        codecSync.start(context)
++    }
++
++    override val requiredPermissions: Array<String> = arrayOf(Manifest.permission.RECORD_AUDIO)
++    override val permissionExplanation: Int = R.string.micstream_permission_explanation
++
++    override fun getUiButtons(): List<PluginUiButton> = listOf(
++        PluginUiButton(
++            context.getString(R.string.micstream_button),
++            R.drawable.ic_mic_black,
++            checked = isStreaming
++        ) { parentActivity ->
++            // The app is visible here, which is what lets Android start the microphone
++            if (isStreaming) {
++                MicStreamService.stop(parentActivity)
++            } else {
++                MicStreamService.start(parentActivity, device.deviceId, DEFAULT_SAMPLE_RATE, DEFAULT_CHANNELS)
++            }
++        }
++    )
++
++    override fun onPacketReceived(np: NetworkPacket): Boolean {
++        if (np.type == PACKET_TYPE_MICSTREAM_CODEC) {
++            codecSync.onPacket(np)
++            return true
++        }
++
++        if (np.getBoolean("stop", false)) {
++            hideRequestNotification()
++            MicStreamService.stop(context)
++            return true
++        }
++
++        if (np.getBoolean("start", false)) {
++            if (isStreaming) return true
++            val sampleRate = np.getInt("sampleRate", DEFAULT_SAMPLE_RATE).coerceIn(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE)
++            val channels = np.getInt("channels", DEFAULT_CHANNELS).coerceIn(1, 2)
++
++            if (LifecycleHelper.isInForeground) {
++                MicStreamService.start(context, device.deviceId, sampleRate, channels)
++            } else {
++                showRequestNotification(sampleRate, channels)
++            }
++        }
++        return true
++    }
++
++    override fun onDestroy() {
++        codecSync.stop()
++        hideRequestNotification()
++        endStreaming()
++    }
++
++    /**
++     * Called by [MicStreamService] once it is running in the foreground.
++     *
++     * @param onEnded invoked when the stream ends for any reason, so the service can stop
++     * @return false if recording could not be started
++     */
++    fun beginStreaming(sampleRate: Int, channels: Int, onEnded: () -> Unit): Boolean {
++        if (!isPermissionGranted(Manifest.permission.RECORD_AUDIO)) {
++            Log.w(TAG, "RECORD_AUDIO is not granted")
++            return false
++        }
++
++        val stream = synchronized(lock) {
++            if (input != null) return true // Already streaming
++
++            try {
++                MicInputStream.open(context.applicationContext, sampleRate, channels, codecSync.codec) { closed ->
++                    synchronized(lock) { if (input === closed) input = null }
++                    onEnded()
++                    notifyUiChanged()
++                }.also { input = it }
++            } catch (e: Exception) {
++                Log.e(TAG, "Could not start recording", e)
++                return false
++            }
++        }
++
++        hideRequestNotification()
++
++        val np = NetworkPacket(PACKET_TYPE_MICSTREAM)
++        np["sampleRate"] = stream.sampleRate
++        np["channels"] = stream.channels
++        np["encoding"] = stream.encoding
++        // Endless stream, so the size is unknown. If the packet can't be sent or the computer never
++        // connects, the link closes the payload and with it the microphone.
++        np.payload = NetworkPacket.Payload(stream, -1L)
++        device.sendPacket(np)
++        notifyUiChanged()
++        return true
++    }
++
++    /** Redraws the device page so the switch shows the current state. */
++    private fun notifyUiChanged() {
++        if (isDeviceInitialized) device.onPluginsChanged()
++    }
++
++    /** Stops recording and closes the connection to the computer. */
++    fun endStreaming() {
++        val stream = synchronized(lock) {
++            val current = input
++            input = null
++            current
++        }
++        stream?.close()
++    }
++
++    private fun showRequestNotification(sampleRate: Int, channels: Int) {
++        val notificationManager = context.getSystemService<NotificationManager>() ?: return
++        val notification = NotificationCompat.Builder(context, NotificationHelper.Channels.HIGHPRIORITY)
++            .setSmallIcon(R.drawable.ic_notification)
++            .setContentTitle(context.getString(R.string.micstream_request_title))
++            .setContentText(context.getString(R.string.micstream_request_text, device.name))
++            .setContentIntent(MicStreamService.startPendingIntent(context, device.deviceId, sampleRate, channels))
++            .setAutoCancel(true)
++            .build()
++        notificationManager.notify(requestNotificationId(), notification)
++    }
++
++    private fun hideRequestNotification() {
++        if (!isDeviceInitialized) return
++        context.getSystemService<NotificationManager>()?.cancel(requestNotificationId())
++    }
++
++    private fun requestNotificationId(): Int = "micstream:${device.deviceId}".hashCode()
++
++    companion object {
++        private const val TAG = "MicStreamPlugin"
++
++        private const val PACKET_TYPE_MICSTREAM = "kdeconnect.micstream"
++        private const val PACKET_TYPE_MICSTREAM_REQUEST = "kdeconnect.micstream.request"
++        private const val PACKET_TYPE_MICSTREAM_CODEC = "kdeconnect.micstream.codec"
++
++        internal const val DEFAULT_SAMPLE_RATE = 48000
++        internal const val DEFAULT_CHANNELS = 1
++        private const val MIN_SAMPLE_RATE = 8000
++        private const val MAX_SAMPLE_RATE = 96000
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/micstream/MicStreamService.kt b/src/main/java/org/kde/kdeconnect/plugins/micstream/MicStreamService.kt
+new file mode 100644
+index 0000000..4e8d56f
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/plugins/micstream/MicStreamService.kt
+@@ -0,0 +1,184 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.plugins.micstream
++
++import android.app.Notification
++import android.app.PendingIntent
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.content.pm.ServiceInfo
++import android.os.Build
++import android.net.wifi.WifiManager
++import android.os.IBinder
++import android.os.PowerManager
++import android.util.Log
++import androidx.core.app.NotificationCompat
++import androidx.core.content.ContextCompat
++import androidx.core.content.getSystemService
++import org.kde.kdeconnect.KdeConnect
++import org.kde.kdeconnect.helpers.NotificationHelper
++import org.kde.kdeconnect_tp.R
++
++/**
++ * Foreground service of type "microphone". Android silences background apps that record without
++ * one, so [MicStreamPlugin] only records while this service is running.
++ */
++class MicStreamService : Service() {
++
++    private var deviceId: String? = null
++
++    private var wifiLock: WifiManager.WifiLock? = null
++    private var wakeLock: PowerManager.WakeLock? = null
++
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        when (intent?.action) {
++            ACTION_START -> start(intent)
++            else -> {
++                // ACTION_STOP, or the system restarting us without an intent
++                stopSelf()
++            }
++        }
++        return START_NOT_STICKY
++    }
++
++    private fun start(intent: Intent) {
++        val id = intent.getStringExtra(EXTRA_DEVICE_ID)
++        val sampleRate = intent.getIntExtra(EXTRA_SAMPLE_RATE, MicStreamPlugin.DEFAULT_SAMPLE_RATE)
++        val channels = intent.getIntExtra(EXTRA_CHANNELS, MicStreamPlugin.DEFAULT_CHANNELS)
++        val device = KdeConnect.getInstance().getDevice(id)
++        val plugin = device?.getPlugin(MicStreamPlugin::class.java)
++
++        // startForeground() has to be called promptly, even when we then give up
++        try {
++            val notification = buildNotification(device?.name ?: "")
++            // The "microphone" foreground service type only exists since Android 11
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
++            } else {
++                startForeground(NOTIFICATION_ID, notification)
++            }
++        } catch (e: Exception) {
++            // eg. ForegroundServiceStartNotAllowedException or a missing permission
++            Log.w(TAG, "Couldn't start the microphone foreground service", e)
++            stopSelf()
++            return
++        }
++
++        deviceId = id
++
++        if (plugin == null || !plugin.beginStreaming(sampleRate, channels, onEnded = { stopSelf() })) {
++            stopSelf()
++        } else {
++            acquireLocks()
++        }
++    }
++
++    /** Keeps Wi-Fi and the CPU awake while the microphone is sent, also with the screen off. */
++    private fun acquireLocks() {
++        if (wifiLock != null || wakeLock != null) return
++
++        runCatching {
++            val wifi = applicationContext.getSystemService<WifiManager>()
++            if (wifi != null) {
++                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
++                } else {
++                    @Suppress("DEPRECATION")
++                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
++                }
++                wifiLock = wifi.createWifiLock(mode, "KDEConnect:MicStream").apply {
++                    setReferenceCounted(false)
++                    acquire()
++                }
++            }
++        }.onFailure { Log.w(TAG, "Could not acquire Wi-Fi lock", it) }
++
++        runCatching {
++            val power = applicationContext.getSystemService<PowerManager>()
++            wakeLock = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KDEConnect:MicStream")?.apply {
++                setReferenceCounted(false)
++                acquire(MAX_WAKE_LOCK_MS)
++            }
++        }.onFailure { Log.w(TAG, "Could not acquire wake lock", it) }
++    }
++
++    private fun releaseLocks() {
++        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
++        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
++        wifiLock = null
++        wakeLock = null
++    }
++
++    private fun buildNotification(deviceName: String): Notification {
++        val stopIntent = PendingIntent.getService(
++            this,
++            0,
++            Intent(this, MicStreamService::class.java).setAction(ACTION_STOP),
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++        )
++        return NotificationCompat.Builder(this, NotificationHelper.Channels.MEDIA_CONTROL)
++            .setSmallIcon(R.drawable.ic_notification)
++            .setContentTitle(getString(R.string.micstream_notification_title))
++            .setContentText(getString(R.string.micstream_notification_text, deviceName))
++            .setOngoing(true)
++            .setShowWhen(false)
++            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
++            .addAction(0, getString(R.string.micstream_notification_stop), stopIntent)
++            .build()
++    }
++
++    override fun onDestroy() {
++        KdeConnect.getInstance().getDevice(deviceId)
++            ?.getPlugin(MicStreamPlugin::class.java)
++            ?.endStreaming()
++        releaseLocks()
++        super.onDestroy()
++    }
++
++    companion object {
++        private const val TAG = "MicStreamService"
++        private const val NOTIFICATION_ID = 0x4d1c // Arbitrary, must differ from the other notifications
++
++        // The wake lock is let go after this long, whatever happens
++        private const val MAX_WAKE_LOCK_MS = 6L * 60 * 60 * 1000
++
++        private const val ACTION_START = "org.kde.kdeconnect.plugins.micstream.START"
++        private const val ACTION_STOP = "org.kde.kdeconnect.plugins.micstream.STOP"
++        private const val EXTRA_DEVICE_ID = "deviceId"
++        private const val EXTRA_SAMPLE_RATE = "sampleRate"
++        private const val EXTRA_CHANNELS = "channels"
++
++        private fun startIntent(context: Context, deviceId: String, sampleRate: Int, channels: Int): Intent =
++            Intent(context, MicStreamService::class.java)
++                .setAction(ACTION_START)
++                .putExtra(EXTRA_DEVICE_ID, deviceId)
++                .putExtra(EXTRA_SAMPLE_RATE, sampleRate)
++                .putExtra(EXTRA_CHANNELS, channels)
++
++        /** Only call this while the app is visible, or from a notification the user tapped. */
++        fun start(context: Context, deviceId: String, sampleRate: Int, channels: Int) {
++            ContextCompat.startForegroundService(context, startIntent(context, deviceId, sampleRate, channels))
++        }
++
++        fun stop(context: Context) {
++            context.stopService(Intent(context, MicStreamService::class.java))
++        }
++
++        /** For a notification: tapping it counts as user interaction, which allows recording to start. */
++        fun startPendingIntent(context: Context, deviceId: String, sampleRate: Int, channels: Int): PendingIntent {
++            val intent = startIntent(context, deviceId, sampleRate, channels)
++            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                PendingIntent.getForegroundService(context, 0, intent, flags)
++            } else {
++                PendingIntent.getService(context, 0, intent, flags)
++            }
++        }
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/ui/AdvancedAudioSettingsActivity.kt b/src/main/java/org/kde/kdeconnect/ui/AdvancedAudioSettingsActivity.kt
+new file mode 100644
+index 0000000..f3e80a8
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/ui/AdvancedAudioSettingsActivity.kt
+@@ -0,0 +1,40 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.ui
++
++import android.os.Bundle
++import org.kde.kdeconnect.base.BaseActivity
++import org.kde.kdeconnect_tp.R
++import org.kde.kdeconnect_tp.databinding.ActivityPluginSettingsBinding
++
++/** Opened from the 3-dot menu of the main page. Holds [AdvancedAudioSettingsFragment]. */
++class AdvancedAudioSettingsActivity : BaseActivity<ActivityPluginSettingsBinding>() {
++
++    override val binding by lazy { ActivityPluginSettingsBinding.inflate(layoutInflater) }
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++
++        setSupportActionBar(binding.toolbarLayout.toolbar)
++        supportActionBar?.apply {
++            setDisplayHomeAsUpEnabled(true)
++            setDisplayShowHomeEnabled(true)
++            setTitle(R.string.advanced_audio_settings)
++        }
++
++        if (supportFragmentManager.findFragmentById(R.id.fragmentPlaceHolder) == null) {
++            supportFragmentManager
++                .beginTransaction()
++                .add(R.id.fragmentPlaceHolder, AdvancedAudioSettingsFragment())
++                .commit()
++        }
++    }
++
++    override fun onSupportNavigateUp(): Boolean {
++        onBackPressedDispatcher.onBackPressed()
++        return true
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/ui/AdvancedAudioSettingsFragment.kt b/src/main/java/org/kde/kdeconnect/ui/AdvancedAudioSettingsFragment.kt
+new file mode 100644
+index 0000000..778bd79
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/ui/AdvancedAudioSettingsFragment.kt
+@@ -0,0 +1,73 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.ui
++
++import android.content.SharedPreferences
++import android.os.Bundle
++import androidx.fragment.app.Fragment
++import org.kde.kdeconnect.KdeConnect
++import org.kde.kdeconnect.plugins.audiostream.AudioSettings
++import org.kde.kdeconnect_tp.R
++
++/**
++ * The first page of the advanced audio settings: the Audio stream and Phone microphone plugins,
++ * each with a switch (on for all devices at once) and, while it is on, its own page of settings
++ * ([SpeakerAudioSettingsFragment], [MicAudioSettingsFragment]). They are stored in the app's
++ * default SharedPreferences, so they are the same for all devices.
++ */
++class AdvancedAudioSettingsFragment : AudioSettingsPageFragment() {
++
++    override val titleRes: Int = R.string.advanced_audio_settings
++
++    // A plugin switch was changed: load or unload the plugin on all devices. Held here because
++    // SharedPreferences only keeps its listeners weakly
++    private val pluginSwitchListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
++        if (key == AudioSettings.KEY_SPEAKER_ENABLED || key == AudioSettings.KEY_MIC_ENABLED) {
++            KdeConnect.getInstance().reloadAllDevicePlugins()
++        }
++    }
++
++    override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
++        val context = preferenceManager.context
++        val screen = preferenceManager.createPreferenceScreen(context)
++        preferenceScreen = screen
++
++        screen.addPreference(
++            AudioPluginPreference(
++                context,
++                AudioSettings.KEY_SPEAKER_ENABLED,
++                R.string.pref_plugin_audiostream,
++                R.string.pref_plugin_audiostream_desc,
++            ) { openPage(SpeakerAudioSettingsFragment()) }
++        )
++        screen.addPreference(
++            AudioPluginPreference(
++                context,
++                AudioSettings.KEY_MIC_ENABLED,
++                R.string.pref_plugin_micstream,
++                R.string.pref_plugin_micstream_desc,
++            ) { openPage(MicAudioSettingsFragment()) }
++        )
++    }
++
++    private fun openPage(page: Fragment) {
++        parentFragmentManager
++            .beginTransaction()
++            .replace(R.id.fragmentPlaceHolder, page)
++            .addToBackStack(null)
++            .commit()
++    }
++
++    override fun onStart() {
++        super.onStart()
++        preferenceManager.sharedPreferences?.registerOnSharedPreferenceChangeListener(pluginSwitchListener)
++    }
++
++    override fun onStop() {
++        preferenceManager.sharedPreferences?.unregisterOnSharedPreferenceChangeListener(pluginSwitchListener)
++        super.onStop()
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/ui/AudioPluginPreference.kt b/src/main/java/org/kde/kdeconnect/ui/AudioPluginPreference.kt
+new file mode 100644
+index 0000000..2d3b534
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/ui/AudioPluginPreference.kt
+@@ -0,0 +1,82 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.ui
++
++import android.content.Context
++import android.util.TypedValue
++import android.view.View
++import androidx.annotation.StringRes
++import androidx.preference.PreferenceViewHolder
++import androidx.preference.SwitchPreference
++import org.kde.kdeconnect_tp.R
++
++/**
++ * A row like those in the plugin list of a device (see [PluginPreference]), for a plugin that is
++ * switched on and off for all devices in the advanced audio settings: name and description, a
++ * switch on the right and, while the switch is on, a divider. Tapping the switch toggles it,
++ * tapping the text calls [onOpenDetails] (the settings of the plugin).
++ */
++class AudioPluginPreference(
++    context: Context,
++    prefKey: String,
++    @StringRes titleRes: Int,
++    @StringRes summaryRes: Int,
++    private val onOpenDetails: () -> Unit,
++) : SwitchPreference(context) {
++
++    init {
++        layoutResource = R.layout.preference_with_button
++        key = prefKey
++        setDefaultValue(true)
++        setTitle(titleRes)
++        setSummary(summaryRes)
++    }
++
++    override fun onBindViewHolder(holder: PreferenceViewHolder) {
++        super.onBindViewHolder(holder)
++
++        val toggleListener = View.OnClickListener {
++            val newState = !isChecked
++            isChecked = newState // Saves it, which the advanced audio settings page acts on
++            onStateChanged(holder, newState)
++        }
++
++        val content = holder.findViewById(R.id.content)
++        val widget = holder.findViewById(android.R.id.widget_frame)
++        val parent = holder.itemView
++        content.setOnClickListener { onOpenDetails() }
++        widget.setOnClickListener(toggleListener)
++        parent.setOnClickListener(toggleListener)
++
++        val value = TypedValue()
++        context.theme.resolveAttribute(android.R.attr.selectableItemBackground, value, true)
++        content.setBackgroundResource(value.resourceId)
++        widget.setBackgroundResource(value.resourceId)
++
++        onStateChanged(holder, isChecked)
++    }
++
++    private fun onStateChanged(holder: PreferenceViewHolder, checked: Boolean) {
++        val content = holder.findViewById(R.id.content)
++        val divider = holder.findViewById(R.id.divider)
++        val widget = holder.findViewById(android.R.id.widget_frame)
++        val parent = holder.itemView
++
++        // The settings can only be opened while the plugin is on
++        divider.visibility = if (checked) View.VISIBLE else View.GONE
++        content.isClickable = checked
++        widget.isClickable = checked
++        parent.isClickable = !checked
++
++        if (checked) {
++            // Cancel duplicate ripple caused by pressed state of parent propagating down
++            content.isPressed = false
++            content.background.jumpToCurrentState()
++            widget.isPressed = false
++            widget.background.jumpToCurrentState()
++        }
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/ui/AudioSettingsPageFragment.kt b/src/main/java/org/kde/kdeconnect/ui/AudioSettingsPageFragment.kt
+new file mode 100644
+index 0000000..761de79
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/ui/AudioSettingsPageFragment.kt
+@@ -0,0 +1,22 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.ui
++
++import androidx.annotation.StringRes
++import androidx.appcompat.app.AppCompatActivity
++import androidx.preference.PreferenceFragmentCompat
++
++/** A page of the advanced audio settings: sets the title of the screen it is shown in. */
++abstract class AudioSettingsPageFragment : PreferenceFragmentCompat() {
++
++    @get:StringRes
++    protected abstract val titleRes: Int
++
++    override fun onResume() {
++        super.onResume()
++        (activity as? AppCompatActivity)?.supportActionBar?.setTitle(titleRes)
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/ui/DeviceFragment.kt b/src/main/java/org/kde/kdeconnect/ui/DeviceFragment.kt
+index b9bde72..0bf937f 100644
+--- a/src/main/java/org/kde/kdeconnect/ui/DeviceFragment.kt
++++ b/src/main/java/org/kde/kdeconnect/ui/DeviceFragment.kt
+@@ -5,6 +5,7 @@
+  */
+ package org.kde.kdeconnect.ui
+ 
++import android.content.Intent
+ import android.os.Build
+ import android.os.Bundle
+ import android.util.Log
+@@ -117,6 +118,10 @@ class DeviceFragment : BaseFragment<ActivityDeviceBinding>() {
+                     true
+                 }
+             }
++            menu.add(R.string.advanced_audio_settings).setOnMenuItemClickListener {
++                startActivity(Intent(requireActivity(), AdvancedAudioSettingsActivity::class.java))
++                true
++            }
+             if (device.isReachable) {
+                 val builder = MaterialAlertDialogBuilder(requireContext())
+                 builder.setTitle(requireContext().resources.getString(R.string.encryption_info_title))
+diff --git a/src/main/java/org/kde/kdeconnect/ui/MicAudioSettingsFragment.kt b/src/main/java/org/kde/kdeconnect/ui/MicAudioSettingsFragment.kt
+new file mode 100644
+index 0000000..0aeb412
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/ui/MicAudioSettingsFragment.kt
+@@ -0,0 +1,19 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.ui
++
++import android.os.Bundle
++import org.kde.kdeconnect_tp.R
++
++/** Settings of the Phone microphone plugin: the codec. */
++class MicAudioSettingsFragment : AudioSettingsPageFragment() {
++
++    override val titleRes: Int = R.string.pref_plugin_micstream
++
++    override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
++        setPreferencesFromResource(R.xml.audio_mic_preferences, rootKey)
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/ui/PairingFragment.kt b/src/main/java/org/kde/kdeconnect/ui/PairingFragment.kt
+index 881987c..1fa1b84 100644
+--- a/src/main/java/org/kde/kdeconnect/ui/PairingFragment.kt
++++ b/src/main/java/org/kde/kdeconnect/ui/PairingFragment.kt
+@@ -76,6 +76,11 @@ class PairingFragment : BaseFragment<DevicesListBinding>() {
+                     true
+                 }
+ 
++                R.id.menu_advanced_audio_settings -> {
++                    startActivity(Intent(activity, AdvancedAudioSettingsActivity::class.java))
++                    true
++                }
++
+                 else -> false
+             }
+         }
+diff --git a/src/main/java/org/kde/kdeconnect/ui/PluginSettingsListFragment.kt b/src/main/java/org/kde/kdeconnect/ui/PluginSettingsListFragment.kt
+index e56706f..c5da10b 100644
+--- a/src/main/java/org/kde/kdeconnect/ui/PluginSettingsListFragment.kt
++++ b/src/main/java/org/kde/kdeconnect/ui/PluginSettingsListFragment.kt
+@@ -23,6 +23,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+ import org.kde.kdeconnect.DeviceStats
+ import org.kde.kdeconnect.KdeConnect
+ import org.kde.kdeconnect.plugins.PluginFactory
++import org.kde.kdeconnect.plugins.audiostream.AudioSettings
+ import org.kde.kdeconnect_tp.R
+ 
+ class PluginSettingsListFragment : PreferenceFragmentCompat() {
+@@ -72,7 +73,8 @@ class PluginSettingsListFragment : PreferenceFragmentCompat() {
+             return
+         }
+ 
+-        val plugins = PluginFactory.sortPluginList(device.supportedPlugins)
++        // Audio stream and Phone microphone are switched in the advanced audio settings instead
++        val plugins = PluginFactory.sortPluginList(device.supportedPlugins).filter { AudioSettings.enabledKeyOf(it) == null }
+         for (pluginKey in plugins) {
+             val pref = PluginPreference(preferenceManager.context, pluginKey, device, cb)
+             preferenceScreen.addPreference(pref)
+diff --git a/src/main/java/org/kde/kdeconnect/ui/SettingsFragment.kt b/src/main/java/org/kde/kdeconnect/ui/SettingsFragment.kt
+index 660ab9b..029c24f 100644
+--- a/src/main/java/org/kde/kdeconnect/ui/SettingsFragment.kt
++++ b/src/main/java/org/kde/kdeconnect/ui/SettingsFragment.kt
+@@ -31,6 +31,7 @@ import androidx.preference.EditTextPreference
+ import androidx.preference.ListPreference
+ import androidx.preference.Preference
+ import androidx.preference.PreferenceFragmentCompat
++import androidx.preference.PreferenceManager
+ import androidx.preference.SwitchPreference
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+ import com.google.android.material.snackbar.Snackbar
+@@ -65,6 +66,8 @@ class SettingsFragment : PreferenceFragmentCompat() {
+             deviceNamePref(context),
+             themePref(context),
+             persistentNotificationPref(context),
++            idleStopPref(context),
++            idleStopMinutesPref(context),
+             trustedNetworkPref(context),
+             devicesByIpPref(context),
+             bluetoothSupportPref(context),
+@@ -169,6 +172,30 @@ class SettingsFragment : PreferenceFragmentCompat() {
+             }
+         }
+ 
++    private fun idleStopPref(context: Context) = SwitchPreference(context).apply {
++        key = KEY_IDLE_STOP_ENABLED
++        setDefaultValue(IDLE_STOP_DEFAULT_ENABLED)
++        setTitle(R.string.setting_idle_stop)
++        setSummary(R.string.setting_idle_stop_description)
++        onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _: Preference?, new: Any ->
++            // The time is only used while the switch is on
++            findPreference<Preference>(KEY_IDLE_STOP_MINUTES)?.isEnabled = new as Boolean
++            true
++        }
++    }
++
++    private fun idleStopMinutesPref(context: Context) = ListPreference(context).apply {
++        key = KEY_IDLE_STOP_MINUTES
++        setTitle(R.string.setting_idle_stop_after)
++        setDialogTitle(R.string.setting_idle_stop_after)
++        setEntries(R.array.idle_stop_minutes_entries)
++        setEntryValues(R.array.idle_stop_minutes_values)
++        setDefaultValue(IDLE_STOP_DEFAULT_MINUTES.toString())
++        summaryProvider = ListPreference.SimpleSummaryProvider.getInstance()
++        isEnabled = PreferenceManager.getDefaultSharedPreferences(context)
++            .getBoolean(KEY_IDLE_STOP_ENABLED, IDLE_STOP_DEFAULT_ENABLED)
++    }
++
+     val activityLauncherWithDevicesByIpRefresh = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+         updateDevicesByIpSummary()
+     }
+@@ -285,5 +312,11 @@ class SettingsFragment : PreferenceFragmentCompat() {
+     companion object {
+         const val KEY_BLUETOOTH_ENABLED: String = "bluetooth_enabled"
+         const val KEY_APP_THEME: String = "theme_pref"
++
++        /** Stop the background service when no device is connected for a while */
++        const val KEY_IDLE_STOP_ENABLED: String = "idle_stop_enabled"
++        const val KEY_IDLE_STOP_MINUTES: String = "idle_stop_minutes"
++        const val IDLE_STOP_DEFAULT_ENABLED: Boolean = true
++        const val IDLE_STOP_DEFAULT_MINUTES: Int = 10
+     }
+ }
+diff --git a/src/main/java/org/kde/kdeconnect/ui/SpeakerAudioSettingsFragment.kt b/src/main/java/org/kde/kdeconnect/ui/SpeakerAudioSettingsFragment.kt
+new file mode 100644
+index 0000000..613acbe
+--- /dev/null
++++ b/src/main/java/org/kde/kdeconnect/ui/SpeakerAudioSettingsFragment.kt
+@@ -0,0 +1,42 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Saimum
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++package org.kde.kdeconnect.ui
++
++import android.os.Bundle
++import androidx.preference.ListPreference
++import androidx.preference.Preference
++import androidx.preference.SwitchPreference
++import org.kde.kdeconnect.plugins.audiostream.AudioSettings
++import org.kde.kdeconnect_tp.R
++
++/**
++ * Settings of the Audio stream plugin: the codec, buffer size, adaptive buffer and reduce delay.
++ * The buffer settings are used by [org.kde.kdeconnect.plugins.audiostream.AudioStreamPlugin] also
++ * while audio is playing.
++ */
++class SpeakerAudioSettingsFragment : AudioSettingsPageFragment() {
++
++    override val titleRes: Int = R.string.pref_plugin_audiostream
++
++    override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
++        setPreferencesFromResource(R.xml.audio_speaker_preferences, rootKey)
++
++        val buffer = findPreference<ListPreference>(AudioSettings.KEY_BUFFER_MS)
++        val adaptive = findPreference<SwitchPreference>(AudioSettings.KEY_ADAPTIVE)
++
++        // With the adaptive buffer on, the size is only the limit it can grow to
++        fun showAsLimit(limit: Boolean) {
++            val title = if (limit) R.string.audio_buffer_max_title else R.string.audio_buffer_title
++            buffer?.setTitle(title)
++            buffer?.setDialogTitle(title)
++        }
++        showAsLimit(adaptive?.isChecked == true)
++        adaptive?.onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _, new ->
++            showAsLimit(new as Boolean)
++            true
++        }
++    }
++}
+diff --git a/src/main/java/org/kde/kdeconnect/ui/compose/screen/device/PluginsScreen.kt b/src/main/java/org/kde/kdeconnect/ui/compose/screen/device/PluginsScreen.kt
+index 9a2e94e..9d5c156 100644
+--- a/src/main/java/org/kde/kdeconnect/ui/compose/screen/device/PluginsScreen.kt
++++ b/src/main/java/org/kde/kdeconnect/ui/compose/screen/device/PluginsScreen.kt
+@@ -21,8 +21,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.Surface
++import androidx.compose.material3.Switch
+ import androidx.compose.material3.Text
+ import androidx.compose.runtime.Composable
++import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.platform.LocalResources
+@@ -153,18 +155,28 @@ private fun PluginButton(
+ ) {
+     Card(
+         shape = MaterialTheme.shapes.medium,
+-        modifier = modifier.semantics { role = Role.Button },
++        modifier = modifier.semantics { role = if (button.checked != null) Role.Switch else Role.Button },
+         onClick = onClick
+     ) {
+         Column(
+             verticalArrangement = Arrangement.spacedBy(10.dp),
+             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+         ) {
+-            Icon(
+-                painter = painterResource(id = button.iconRes),
+-                modifier = Modifier.padding(top = 12.dp),
+-                contentDescription = null
+-            )
++            Row(
++                modifier = Modifier.fillMaxWidth(),
++                verticalAlignment = Alignment.CenterVertically,
++                horizontalArrangement = Arrangement.SpaceBetween
++            ) {
++                Icon(
++                    painter = painterResource(id = button.iconRes),
++                    modifier = Modifier.padding(top = 12.dp),
++                    contentDescription = null
++                )
++                // The whole card is the click target, the switch only shows the state
++                button.checked?.let { checked ->
++                    Switch(checked = checked, onCheckedChange = null)
++                }
++            }
+             Text(
+                 text = button.name,
+                 maxLines = 2,
+diff --git a/src/main/res/menu/pairing.xml b/src/main/res/menu/pairing.xml
+index 0be3adf..9247d44 100644
+--- a/src/main/res/menu/pairing.xml
++++ b/src/main/res/menu/pairing.xml
+@@ -28,4 +28,10 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+         android:title="@string/trusted_networks"
+         kdeconnect:showAsAction="never" />
+ 
++    <item
++        android:id="@+id/menu_advanced_audio_settings"
++        android:orderInCategory="900"
++        android:title="@string/advanced_audio_settings"
++        kdeconnect:showAsAction="never" />
++
+ </menu>
+diff --git a/src/main/res/values/strings.xml b/src/main/res/values/strings.xml
+index 77cb597..8981d63 100644
+--- a/src/main/res/values/strings.xml
++++ b/src/main/res/values/strings.xml
+@@ -458,6 +458,51 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+ 
+     <string name="pref_plugin_systemvolume">System volume</string>
+     <string name="pref_plugin_systemvolume_desc">Control the system volume of the remote device</string>
++    <string name="pref_plugin_audiostream">Audio stream</string>
++    <string name="pref_plugin_audiostream_desc">Play audio from the computer on the speaker of this device</string>
++    <string name="pref_plugin_micstream">Phone microphone</string>
++    <string name="pref_plugin_micstream_desc">Use this device as a microphone for the computer</string>
++    <string name="audiostream_button">Play PC audio here</string>
++    <string name="micstream_button">Use as PC microphone</string>
++    <string name="micstream_permission_explanation">Microphone access is needed to send audio to the computer</string>
++    <string name="micstream_notification_title">Microphone is being shared</string>
++    <string name="micstream_notification_text">Sending audio to %1$s</string>
++    <string name="micstream_notification_stop">Stop</string>
++    <string name="micstream_request_title">Microphone requested</string>
++    <string name="micstream_request_text">%1$s asks to use the microphone of this device. Tap to allow.</string>
++    <string name="audiostream_codec_title">Speaker codec</string>
++    <string name="micstream_codec_title">Microphone codec</string>
++    <string-array name="stream_codec_entries">
++        <item>PCM (uncompressed, more data)</item>
++        <item>Opus (compressed, less data)</item>
++    </string-array>
++    <string-array name="stream_codec_values" translatable="false">
++        <item>pcm</item>
++        <item>opus</item>
++    </string-array>
++    <string name="advanced_audio_settings">Advanced audio settings</string>
++    <string name="audio_buffer_title">Buffer size</string>
++    <string name="audio_buffer_max_title">Maximum buffer size</string>
++    <string-array name="audio_buffer_entries">
++        <item>50 ms</item>
++        <item>100 ms</item>
++        <item>200 ms</item>
++        <item>300 ms</item>
++        <item>400 ms</item>
++        <item>500 ms</item>
++    </string-array>
++    <string-array name="audio_buffer_values" translatable="false">
++        <item>50</item>
++        <item>100</item>
++        <item>200</item>
++        <item>300</item>
++        <item>400</item>
++        <item>500</item>
++    </string-array>
++    <string name="audio_adaptive_title">Adaptive buffer</string>
++    <string name="audio_adaptive_summary">Starts with a small buffer (100 ms) and makes it bigger, one step at a time, only when the audio breaks up. On a good network the buffer stays small. The buffer size above is the most it can grow to.</string>
++    <string name="audio_delay_reduce_title">Reduce delay</string>
++    <string name="audio_delay_reduce_summary">When audio piles up, play it faster (1.5x) until the delay is gone, instead of cutting it. Back to normal speed once caught up.</string>
+     <string name="mute">Mute</string>
+     <string name="all">All</string>
+ 
+@@ -473,6 +518,21 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+     <string name="setting_persistent_notification">Show persistent notification</string>
+     <string name="setting_persistent_notification_oreo">Persistent notification</string>
+     <string name="setting_persistent_notification_description">Tap to enable/disable in Notification settings</string>
++    <string name="setting_idle_stop">Stop app when no device is connected</string>
++    <string name="setting_idle_stop_description">Stops the background service, and its notification, when no device has been connected for the chosen time. Open the app to start it again.</string>
++    <string name="setting_idle_stop_after">Stop after</string>
++    <string-array name="idle_stop_minutes_entries">
++        <item>5 minutes</item>
++        <item>10 minutes</item>
++        <item>20 minutes</item>
++        <item>30 minutes</item>
++    </string-array>
++    <string-array name="idle_stop_minutes_values" translatable="false">
++        <item>5</item>
++        <item>10</item>
++        <item>20</item>
++        <item>30</item>
++    </string-array>
+ 
+     <string name="extra_options">Extra options</string>
+     <string name="privacy_options">Privacy options</string>
+diff --git a/src/main/res/xml/audio_mic_preferences.xml b/src/main/res/xml/audio_mic_preferences.xml
+new file mode 100644
+index 0000000..06cfe4a
+--- /dev/null
++++ b/src/main/res/xml/audio_mic_preferences.xml
+@@ -0,0 +1,20 @@
++<?xml version="1.0" encoding="utf-8"?>
++
++<!--
++SPDX-FileCopyrightText: 2026 Saimum
++
++SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++-->
++
++<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent">
++
++    <ListPreference
++        android:defaultValue="pcm"
++        android:entries="@array/stream_codec_entries"
++        android:entryValues="@array/stream_codec_values"
++        android:key="audio_mic_codec"
++        android:summary="%s"
++        android:title="@string/micstream_codec_title" />
++</PreferenceScreen>
+diff --git a/src/main/res/xml/audio_speaker_preferences.xml b/src/main/res/xml/audio_speaker_preferences.xml
+new file mode 100644
+index 0000000..5bcb8a3
+--- /dev/null
++++ b/src/main/res/xml/audio_speaker_preferences.xml
+@@ -0,0 +1,40 @@
++<?xml version="1.0" encoding="utf-8"?>
++
++<!--
++SPDX-FileCopyrightText: 2026 Saimum
++
++SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++-->
++
++<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent">
++
++    <ListPreference
++        android:defaultValue="pcm"
++        android:entries="@array/stream_codec_entries"
++        android:entryValues="@array/stream_codec_values"
++        android:key="audio_speaker_codec"
++        android:summary="%s"
++        android:title="@string/audiostream_codec_title" />
++
++    <ListPreference
++        android:defaultValue="100"
++        android:entries="@array/audio_buffer_entries"
++        android:entryValues="@array/audio_buffer_values"
++        android:key="audio_buffer_ms"
++        android:summary="%s"
++        android:title="@string/audio_buffer_title" />
++
++    <SwitchPreference
++        android:defaultValue="false"
++        android:key="audio_adaptive_buffer"
++        android:summary="@string/audio_adaptive_summary"
++        android:title="@string/audio_adaptive_title" />
++
++    <SwitchPreference
++        android:defaultValue="true"
++        android:key="audio_delay_reduce"
++        android:summary="@string/audio_delay_reduce_summary"
++        android:title="@string/audio_delay_reduce_title" />
++</PreferenceScreen>

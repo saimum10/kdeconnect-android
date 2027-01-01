@@ -68,6 +68,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
     <uses-permission android:name="android.permission.READ_LOGS" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.CAMERA" />
@@ -102,6 +103,11 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
             android:name="com.android.mms.transaction.TransactionService"
             android:enabled="true"
             android:exported="true" />
+
+        <service
+            android:name="org.kde.kdeconnect.plugins.micstream.MicStreamService"
+            android:foregroundServiceType="microphone"
+            android:exported="false" />
 
         <service
             android:name="org.kde.kdeconnect.BackgroundService"
@@ -424,6 +430,16 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
         <activity
             android:name="org.kde.kdeconnect.ui.TrustedNetworksActivity"
             android:label="@string/trusted_networks"
+            android:parentActivityName="org.kde.kdeconnect.ui.MainActivity">
+            <meta-data
+                android:name="android.support.PARENT_ACTIVITY"
+                android:value="org.kde.kdeconnect.ui.MainActivity" />
+        </activity>
+
+        <activity
+            android:name="org.kde.kdeconnect.ui.AdvancedAudioSettingsActivity"
+            android:label="@string/advanced_audio_settings"
+            android:exported="false"
             android:parentActivityName="org.kde.kdeconnect.ui.MainActivity">
             <meta-data
                 android:name="android.support.PARENT_ACTIVITY"

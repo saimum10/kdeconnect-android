@@ -76,6 +76,11 @@ class PairingFragment : BaseFragment<DevicesListBinding>() {
                     true
                 }
 
+                R.id.menu_advanced_audio_settings -> {
+                    startActivity(Intent(activity, AdvancedAudioSettingsActivity::class.java))
+                    true
+                }
+
                 else -> false
             }
         }

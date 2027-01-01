@@ -1,0 +1,100 @@
+# Builds the KDE Connect Android app (with the audiostream/micstream patches).
+#
+#   - push to main/master, PRs, manual run -> APK(s) uploaded as workflow artifacts
+#   - called by release.yml                -> same build, then release.yml publishes it
+#
+# Without signing secrets : only the DEBUG apk is built.
+#   Application id org.kde.kdeconnect_tp.debug (installs next to the official app).
+# With signing secrets    : the RELEASE apk (R8, zipaligned, signed with YOUR key) is
+#   built too. Application id org.kde.kdeconnect_tp (same as the official app, so
+#   uninstall the official KDE Connect first).
+#
+# Secrets (Settings -> Secrets and variables -> Actions):
+#   KEYSTORE_BASE64    base64 of your .jks/.keystore   (base64 -w0 release.jks)
+#   KEYSTORE_PASSWORD
+#   KEY_ALIAS
+#   KEY_PASSWORD       (optional, defaults to KEYSTORE_PASSWORD)
+
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Secrets can't be tested in a step-level `if:`, so expose just a true/false flag.
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # The action's default 'tools platform-tools' fails: Google removed the
+          # legacy 'tools' package ("Failed to find package 'tools'", exit code 1).
+          packages: platform-tools
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Build debug APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --console=plain assembleDebug
+
+      - name: Collect debug APK
+        run: |
+          mkdir -p dist
+          cp build/outputs/apk/debug/*.apk dist/kdeconnect-audiostream-debug.apk
+
+      - name: Build release APK
+        if: env.HAS_KEYSTORE == 'true'
+        run: ./gradlew --no-daemon --console=plain assembleRelease
+
+      - name: Align and sign release APK
+        if: env.HAS_KEYSTORE == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          K_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)"
+          UNSIGNED="$(ls build/outputs/apk/release/*.apk | head -n1)"
+          KS="$RUNNER_TEMP/release.keystore"
+          export K_PASS="${K_PASS:-$KS_PASS}"
+
+          echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign \
+            --ks "$KS" --ks-pass env:KS_PASS \
+            --ks-key-alias "$KEY_ALIAS" --key-pass env:K_PASS \
+            --out dist/kdeconnect-audiostream-release.apk \
+            "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --verbose dist/kdeconnect-audiostream-release.apk
+
+          rm -f "$KS"
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v5
+        with:
+          name: kdeconnect-audiostream-apk
+          path: dist/*.apk
+          if-no-files-found: error
